@@ -24,7 +24,7 @@ Package name differs from directory name:
 |---|---|---|
 | `core/` | `markhor_core` | Domain logic: library (collections, documents, folders), chat/embedding traits, chunking, markdown, permissions, dependency injection, extension trait |
 | `core_derive/` | `markhor_core_derive` | Proc macro `#[derive(Provide)]` used by `markhor_core` |
-| `extensions/` | `markhor_extensions` | Concrete extensions: `google` (Gemini API, serves Gemini/Gemma models), `anthropic`, `mistral` (OCR and files), `chunking::plaintext`, `plugin` |
+| `extensions/` | `markhor_extensions` | Concrete extensions: `google` (Gemini API, serves Gemini/Gemma models), `anthropic`, `openai`, `mistral` (OCR and files), `chunking::plaintext`, `plugin` |
 | `markhor/` | `markhor` | Library (no binary): `agent` (agent builder/config), `chat` (`Simple` chat orchestration), `user`. `cli.rs` holds clap definitions that no binary uses yet |
 | `cli/` | `markhor_cli` | The `markhor` binary (subcommands `chat`, `import`; sources in `cli/src/commands/`) and the terminal UI library (`convert`, `html`, `ui`) |
 | `cli/sim` | `markhor_chat_sim` | Unpublished dev simulator binary `markhor-chat-sim` |
