@@ -12,7 +12,7 @@ use markhor_core::{
     extension::{Extension, InitExtensionError},
 };
 
-// Parts are unused until the chat implementation lands.
+// Some `api` items (error details, model metadata) aren't read yet.
 #[allow(dead_code, unused_imports)]
 mod api;
 mod chat;

@@ -8,11 +8,8 @@ use serde::Serialize;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub(crate) enum Message {
-    /// Instructions for models that support the `developer` role (o1 and later, GPT-4.1 and
-    /// later). Older models and many compatible servers only know `system`.
-    Developer {
-        content: String,
-    },
+    /// Instructions for the model. OpenAI's newer models call this role `developer`, but they
+    /// accept `system` as an alias, and compatible servers only know `system`.
     System {
         content: String,
     },
@@ -96,9 +93,6 @@ mod tests {
     #[test]
     fn roles_serialize_as_tagged_messages() {
         let messages = vec![
-            Message::Developer {
-                content: "be brief".into(),
-            },
             Message::System {
                 content: "be kind".into(),
             },
@@ -112,7 +106,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(messages).unwrap(),
             json!([
-                {"role": "developer", "content": "be brief"},
                 {"role": "system", "content": "be kind"},
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "content": "hello"},

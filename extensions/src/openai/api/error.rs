@@ -41,6 +41,8 @@ pub(crate) enum ErrorKind {
     /// The account is out of credit. OpenAI reports this as a 429, but retrying won't help.
     QuotaExceeded,
     InvalidRequest,
+    /// The prompt was rejected by content moderation.
+    ContentFilter,
     Other,
 }
 
@@ -54,6 +56,7 @@ impl ErrorKind {
             Some("model_not_found") => return Self::ModelNotFound,
             Some("insufficient_quota") => return Self::QuotaExceeded,
             Some("rate_limit_exceeded") => return Self::RateLimit,
+            Some("content_policy_violation" | "invalid_prompt") => return Self::ContentFilter,
             _ => {}
         }
         match status {
@@ -116,6 +119,11 @@ mod tests {
         assert_eq!(
             ErrorKind::classify(StatusCode::BAD_REQUEST, Some(&model)),
             ErrorKind::ModelNotFound
+        );
+        let policy = error(json!({"error": {"message": "x", "code": "content_policy_violation"}}));
+        assert_eq!(
+            ErrorKind::classify(StatusCode::BAD_REQUEST, Some(&policy)),
+            ErrorKind::ContentFilter
         );
     }
 
