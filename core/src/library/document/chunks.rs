@@ -1,4 +1,7 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    ops::Range,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -47,8 +50,7 @@ impl<'a> Iterator for Chunks<'a> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChunkCache {
-    #[serde(flatten)]
-    pub(crate) chunk: crate::chunking::ChunkData,
+    pub(crate) text_range: Range<usize>,
     pub(crate) hash: HashValue,
     pub(crate) embeddings: HashMap<String, Embedding>,
 }
@@ -62,7 +64,7 @@ pub struct Chunk<'a> {
 
 impl<'a> Chunk<'a> {
     pub fn text(&self) -> &'a str {
-        &self.text[self.data.chunk.text_range.clone()]
+        &self.text[self.data.text_range.clone()]
     }
 
     pub fn hash(&self) -> &HashValue {
@@ -87,7 +89,7 @@ pub struct ChunkMut<'a> {
 
 impl<'a> ChunkMut<'a> {
     pub fn text(&self) -> &'a str {
-        &self.text[self.data.chunk.text_range.clone()]
+        &self.text[self.data.text_range.clone()]
     }
 
     pub fn hash(&self) -> &HashValue {

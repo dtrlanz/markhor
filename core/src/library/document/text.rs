@@ -175,15 +175,15 @@ impl Part {
             self.id
         );
         cached_chunks.truncate(chunks.len());
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let chunk_text = &self.content[chunk.text_range.clone()];
+        for (idx, text_range) in chunks.into_iter().enumerate() {
+            let chunk_text = &self.content[text_range.clone()];
             let hash = HashValue::from(chunk_text);
             if idx < cached_chunks.len() {
                 // Chunk has been cached before; check equality
-                if cached_chunks[idx].chunk != chunk || cached_chunks[idx].hash != hash {
+                if cached_chunks[idx].text_range != text_range || cached_chunks[idx].hash != hash {
                     // Cache is outdated, update & drop invalid embeddings
                     cached_chunks[idx] = ChunkCache {
-                        chunk,
+                        text_range,
                         hash,
                         embeddings: HashMap::new(),
                     };
@@ -191,7 +191,7 @@ impl Part {
             } else {
                 // New chunk, add to cache
                 cached_chunks.push(ChunkCache {
-                    chunk: chunk,
+                    text_range,
                     hash,
                     embeddings: HashMap::new(),
                 });

@@ -1445,20 +1445,12 @@ extensions:
                 text_part_id.clone(),
                 vec![
                     ChunkCache {
-                        chunk: crate::chunking::ChunkData {
-                            text_range: 0..5,
-                            heading_path: None,
-                            token_count: None,
-                        },
+                        text_range: 0..5,
                         hash: HashValue::from("hello"),
                         embeddings: HashMap::new(),
                     },
                     ChunkCache {
-                        chunk: crate::chunking::ChunkData {
-                            text_range: 5..11,
-                            heading_path: None,
-                            token_count: None,
-                        },
+                        text_range: 5..11,
                         hash: HashValue::from(" world"),
                         embeddings: HashMap::new(),
                     },
