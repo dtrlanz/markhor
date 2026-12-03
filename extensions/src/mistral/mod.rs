@@ -1,4 +1,4 @@
-//! Mistral API client (OCR and Files so far; chat to follow).
+//! Mistral API client (OCR, Files and chat).
 //!
 //! The client can be used on its own:
 //!

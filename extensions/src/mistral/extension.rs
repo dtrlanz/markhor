@@ -27,7 +27,7 @@ impl Extension for Client {
     }
 
     fn description(&self) -> &str {
-        "Client for Mistral AI (OCR only so far)"
+        "Client for Mistral AI (OCR and chat)"
     }
 
     async fn initialize(&mut self) -> Result<(), InitExtensionError> {
@@ -45,6 +45,7 @@ impl Extension for Client {
             .iter()
             .map(|model_name| {
                 Box::new(ChatClient {
+                    inner: self.inner.clone(),
                     model_name: model_name.clone(),
                 }) as Box<dyn ChatModel>
             })

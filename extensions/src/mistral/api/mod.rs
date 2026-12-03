@@ -15,6 +15,9 @@ use serde::de::DeserializeOwned;
 
 use crate::mistral::Error;
 
+pub(crate) use chat::{
+    ChatCompletionRequest, ChatCompletionResponse, Message, StopReason, UserPart,
+};
 pub(crate) use error::ErrorResponse;
 pub(crate) use files::{DeleteResponse, FileObject, PURPOSE_OCR, SignedUrl};
 pub(crate) use models::ListModelsResponse;
