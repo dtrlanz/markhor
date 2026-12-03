@@ -4,6 +4,7 @@
 //! API documents as nullable or optional are `Option`s. Every endpoint goes through [`send`], so
 //! status handling and error parsing live in one place.
 
+mod chat;
 mod error;
 mod files;
 mod models;
