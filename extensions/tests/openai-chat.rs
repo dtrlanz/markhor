@@ -48,7 +48,7 @@ async fn model_list_is_initialized() {
 async fn resolved_chat_model_can_generate() {
     let session = session_with_openai().await;
 
-    let wanted = std::env::var("OPENAI_MODEL").unwrap_or("gpt-4.1-mini".into());
+    let wanted = std::env::var("OPENAI_MODEL").unwrap_or("gpt-6-luna".into());
     // Models are listed newest first, so this picks the newest match.
     let models: Vec<Comp<dyn ChatModel>> = session.resolve().unwrap();
     let model = models
