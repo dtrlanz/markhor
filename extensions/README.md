@@ -8,6 +8,7 @@ Each extension implements the `Extension` trait from `markhor_core` and returns 
 
 - `google`: Gemini API client.
 - `anthropic`: Anthropic API client and chat model.
+- `openai`: OpenAI API client (Chat Completions; also works with compatible servers).
 - `mistral`: Mistral API client for OCR and file handling.
 - `chunking::plaintext`: Plain-text chunker.
 
