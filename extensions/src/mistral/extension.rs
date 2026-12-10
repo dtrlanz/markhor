@@ -6,12 +6,13 @@
 
 use async_trait::async_trait;
 use markhor_core::{
-    extension::Extension,
+    chat::ChatModel,
+    extension::{Extension, InitExtensionError},
     ocr::{self as ocr_core, OcrModel},
 };
 use mime::Mime;
 
-use super::{Client, DocumentSource, Error};
+use super::{ChatClient, Client, DocumentSource, Error};
 
 const EXTENSION_URI: &str = "https://github.com/dtrlanz/markhor/tree/main/extensions/src/mistral";
 
@@ -26,7 +27,29 @@ impl Extension for Client {
     }
 
     fn description(&self) -> &str {
-        "Client for Mistral AI (OCR only so far)"
+        "Client for Mistral AI (OCR and chat)"
+    }
+
+    async fn initialize(&mut self) -> Result<(), InitExtensionError> {
+        // `InitExtensionError` has no variant for network/API failures. Until it does, a
+        // failed listing is logged and leaves the extension without chat models.
+        match self.list_chat_models().await {
+            Ok(ids) => self.model_list = self.inner.config.select_models(ids),
+            Err(error) => tracing::warn!(%error, "failed to list Mistral models"),
+        }
+        Ok(())
+    }
+
+    fn chat_models(&self) -> Vec<Box<dyn ChatModel>> {
+        self.model_list
+            .iter()
+            .map(|model_name| {
+                Box::new(ChatClient {
+                    inner: self.inner.clone(),
+                    model_name: model_name.clone(),
+                }) as Box<dyn ChatModel>
+            })
+            .collect()
     }
 
     fn ocr_models(&self) -> Vec<Box<dyn OcrModel>> {

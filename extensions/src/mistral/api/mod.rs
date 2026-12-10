@@ -1,11 +1,13 @@
-//! Wire-level types and plumbing for the Mistral API (`/v1/ocr`, `/v1/files`).
+//! Wire-level types and plumbing for the Mistral API (`/v1/ocr`, `/v1/files`, `/v1/models`).
 //!
 //! Only the fields this crate uses are modelled; unknown response fields are ignored. Fields the
 //! API documents as nullable or optional are `Option`s. Every endpoint goes through [`send`], so
 //! status handling and error parsing live in one place.
 
+mod chat;
 mod error;
 mod files;
+mod models;
 mod ocr;
 
 use reqwest::RequestBuilder;
@@ -13,8 +15,12 @@ use serde::de::DeserializeOwned;
 
 use crate::mistral::Error;
 
+pub(crate) use chat::{
+    ChatCompletionRequest, ChatCompletionResponse, Message, StopReason, UserPart,
+};
 pub(crate) use error::ErrorResponse;
 pub(crate) use files::{DeleteResponse, FileObject, PURPOSE_OCR, SignedUrl};
+pub(crate) use models::ListModelsResponse;
 pub(crate) use ocr::{Document, Image, OcrRequest, OcrResponse};
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.mistral.ai/v1";

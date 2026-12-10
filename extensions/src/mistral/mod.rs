@@ -1,4 +1,4 @@
-//! Mistral API client (OCR and Files so far; chat to follow).
+//! Mistral API client (OCR, Files and chat).
 //!
 //! The client can be used on its own:
 //!
@@ -27,16 +27,18 @@ use reqwest::RequestBuilder;
 // The wire types model fields that the public API doesn't expose (yet).
 #[allow(dead_code)]
 mod api;
+mod chat;
 mod error;
 mod extension;
 mod files;
 mod ocr;
 
+pub use chat::ChatClient;
 pub use error::Error;
 pub use files::{FileVisibility, Files, UploadOptions, UploadedFile};
 pub use ocr::{DocumentSource, OcrImage, OcrOptions, OcrOutput, OcrPage};
 
-use api::DEFAULT_BASE_URL;
+use api::{DEFAULT_BASE_URL, ListModelsResponse, send};
 
 const DEFAULT_OCR_MODEL: &str = "mistral-ocr-latest";
 
@@ -45,6 +47,9 @@ pub struct Client {
     // unique per client instance but shared across components
     #[provide(each)]
     inner: Arc<ClientInner>,
+    // chat model ids found by `initialize`
+    #[provide(default)]
+    model_list: Vec<String>,
 }
 
 #[derive(Debug, Provide)]
@@ -71,12 +76,24 @@ impl Client {
                 config: Arc::new(config),
                 http_client: Arc::new(reqwest::Client::new()),
             }),
+            model_list: vec![],
         }
     }
 
     /// Operations on files stored with Mistral (uploads, signed URLs, deletion).
     pub fn files(&self) -> Files<'_> {
         Files::new(&self.inner)
+    }
+
+    /// Ids of the models that support chat completions, as reported by `GET /models`.
+    pub(crate) async fn list_chat_models(&self) -> Result<Vec<String>, Error> {
+        let response: ListModelsResponse = send(self.inner.get("models")).await?;
+        Ok(response
+            .data
+            .into_iter()
+            .filter(|m| m.capabilities.completion_chat)
+            .map(|m| m.id)
+            .collect())
     }
 }
 
@@ -92,6 +109,7 @@ impl BuildFrom<ClientConfig> for Client {
                 config: Arc::new(config),
                 http_client: client.inner.http_client.clone(),
             }),
+            model_list: client.model_list,
         }
     }
 }
@@ -129,6 +147,14 @@ pub struct ClientConfig {
 
     /// The model used for OCR unless [`OcrOptions::model`] overrides it.
     pub ocr_model: String,
+
+    /// If non-empty, only chat models matching one of these patterns are offered.
+    ///
+    /// Patterns are exact ids or ids with a single leading or trailing `*` (e.g., `mistral-*`).
+    pub allow_models: Vec<String>,
+
+    /// Chat models matching any of these patterns are never offered, even if allowed.
+    pub deny_models: Vec<String>,
 }
 
 impl Default for ClientConfig {
@@ -136,7 +162,32 @@ impl Default for ClientConfig {
         Self {
             api_base_url: Some(DEFAULT_BASE_URL.to_string()),
             ocr_model: DEFAULT_OCR_MODEL.to_string(),
+            allow_models: vec![],
+            deny_models: vec![],
         }
+    }
+}
+
+impl ClientConfig {
+    /// Applies the allow and deny lists, preserving the given order.
+    fn select_models(&self, mut ids: Vec<String>) -> Vec<String> {
+        ids.retain(|id| {
+            (self.allow_models.is_empty() || self.allow_models.iter().any(|p| model_matches(p, id)))
+                && !self.deny_models.iter().any(|p| model_matches(p, id))
+        });
+        ids
+    }
+}
+
+/// Matches a model id against a pattern: either an exact id, or an id with a single leading
+/// or trailing `*` wildcard (e.g., `mistral-*` or `*-latest`).
+fn model_matches(pattern: &str, id: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        id.ends_with(suffix)
+    } else if let Some(prefix) = pattern.strip_suffix('*') {
+        id.starts_with(prefix)
+    } else {
+        pattern == id
     }
 }
 
@@ -149,4 +200,96 @@ pub(crate) fn test_client(server: &wiremock::MockServer) -> Client {
             ..Default::default()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use markhor_core::extension::Extension;
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    use super::*;
+
+    async fn mount_models(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list",
+                "data": [
+                    {"id": "mistral-large-latest", "capabilities": {"completion_chat": true}},
+                    {"id": "mistral-embed", "capabilities": {"completion_chat": false}},
+                    {"id": "mistral-small-latest", "capabilities": {"completion_chat": true}},
+                    {"id": "mistral-ocr-latest"},
+                ],
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn chat_model_names(client: &Client) -> Vec<String> {
+        client
+            .chat_models()
+            .iter()
+            .map(|m| m.model_name().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn chat_models_are_those_with_chat_capability() {
+        let server = MockServer::start().await;
+        mount_models(&server).await;
+
+        let mut client = test_client(&server);
+        client.initialize().await.unwrap();
+
+        assert_eq!(
+            chat_model_names(&client),
+            ["mistral-large-latest", "mistral-small-latest"]
+        );
+    }
+
+    #[tokio::test]
+    async fn deny_patterns_override_allow_patterns() {
+        let server = MockServer::start().await;
+        mount_models(&server).await;
+
+        let mut client = Client::with_config(
+            ApiKey::new("test-key".into(), "mistral".into(), "proj".into()),
+            ClientConfig {
+                api_base_url: Some(format!("{}/v1", server.uri())),
+                allow_models: vec!["mistral-*".into()],
+                deny_models: vec!["*-small-latest".into()],
+                ..Default::default()
+            },
+        );
+        client.initialize().await.unwrap();
+
+        assert_eq!(chat_model_names(&client), ["mistral-large-latest"]);
+    }
+
+    #[tokio::test]
+    async fn listing_failure_leaves_no_chat_models_and_keeps_message() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "object": "error",
+                "message": "Unauthorized",
+                "type": "invalid_request_error",
+            })))
+            .mount(&server)
+            .await;
+
+        let mut client = test_client(&server);
+        client.initialize().await.unwrap();
+        assert!(client.chat_models().is_empty());
+
+        let err = client.list_chat_models().await.unwrap_err();
+        assert!(err.to_string().contains("Unauthorized"), "{err}");
+    }
 }
