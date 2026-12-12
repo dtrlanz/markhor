@@ -21,6 +21,7 @@ use crate::{
     permissions::{Permission, Restricted, normalize, permission_by_name},
 };
 
+mod cache;
 pub mod chunks;
 pub mod text;
 use chunks::{Chunk, ChunkCache, ChunkIdx, ChunkMut, Chunks, GetChunkError};
@@ -36,7 +37,7 @@ pub struct Document {
     text: tokio::sync::OnceCell<Text>,
     metadata: DocumentMetadata,
     metadata_hash: std::sync::OnceLock<HashValue>,
-    cache: DocCache,
+    doc_cache: DocCache,
     chunker_cache: HashMap<String, HashMap<String, Vec<ChunkCache>>>,
 }
 
@@ -125,7 +126,7 @@ impl Document {
     }
 
     pub(crate) fn extension_cache(&self, extension: &str) -> Option<&ExtensionCache> {
-        self.cache.extensions.get(extension)
+        self.doc_cache.extensions.get(extension)
     }
 
     // It's not clear there's a use for this method, so keeping it private for now. It's analogous
@@ -153,7 +154,7 @@ impl Document {
 
         let text_hash = text.hash();
         let chunker_cache_is_valid = self
-            .cache
+            .doc_cache
             .extensions
             .get(&chunker_id)
             .map(|ext_cache| ext_cache.hash == Some(text_hash))
@@ -184,7 +185,7 @@ impl Document {
             }
 
             // Update extension cache hash, indicating extension cache overall is now valid
-            self.cache
+            self.doc_cache
                 .extensions
                 .entry(chunker.metadata_id())
                 .or_default()
@@ -526,7 +527,7 @@ impl Document {
             text: Text::new().into(),
             metadata,
             metadata_hash: Default::default(),
-            cache: Default::default(),
+            doc_cache: Default::default(),
             chunker_cache: Default::default(),
         };
         let result = match written {
@@ -578,7 +579,7 @@ impl Document {
             text: Default::default(),
             metadata,
             metadata_hash: Default::default(),
-            cache: Default::default(),
+            doc_cache: Default::default(),
             chunker_cache: Default::default(),
         };
         doc.load().await?;
@@ -714,7 +715,7 @@ impl Document {
         text.import(text_import.as_deref(), self.metadata.doc_parts.as_deref());
         self.text = text.into();
 
-        self.cache = cache.await.unwrap().ok().flatten().unwrap_or_default();
+        self.doc_cache = cache.await.unwrap().ok().flatten().unwrap_or_default();
 
         Ok(())
     }
@@ -806,7 +807,8 @@ impl Document {
         }
 
         // Save cache to cache file
-        self.write_cache_file(".cache.yaml", &self.cache).await?;
+        self.write_cache_file(".cache.yaml", &self.doc_cache)
+            .await?;
 
         // Save chunk cache to chunk cache file for each chunker
         for (chunker_id, chunk_cache) in &self.chunker_cache {
@@ -1403,7 +1405,7 @@ extensions:
             .unwrap();
 
         // Update cache
-        doc.cache.extensions.insert(
+        doc.doc_cache.extensions.insert(
             "foo".to_string(),
             ExtensionCache {
                 hash: Some(HashValue::from("hello world")),
@@ -1419,7 +1421,7 @@ extensions:
             fs::read_to_string(&dir.join(ATTACHMENTS_DIR).join("doc.md").join(".cache.yaml"))
                 .await
                 .unwrap();
-        let expected_cache = serde_yaml_ng::to_string(&doc.cache).unwrap();
+        let expected_cache = serde_yaml_ng::to_string(&doc.doc_cache).unwrap();
         assert_eq!(cache_content, expected_cache);
     }
 
