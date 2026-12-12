@@ -13,15 +13,23 @@ use crate::{
     library::{HashValue, Part, Text},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChunkCache {
-    hash: HashValue,
+    /// Hash of the text this cache was last validated against; `None` if never validated.
+    hash: Option<HashValue>,
     parts: HashMap<String, Vec<ChunkData>>,
 }
 
 impl ChunkCache {
     pub fn is_valid(&self, text: &Text) -> bool {
-        self.hash == text.hash()
+        self.hash == Some(text.hash())
+    }
+
+    pub(crate) fn part(&self, part_id: &str) -> &[ChunkData] {
+        self.parts
+            .get(part_id)
+            .map(Vec::as_slice)
+            .expect("ChunkCache should have been validated before accessing chunks")
     }
 
     pub(crate) fn validate<'a>(
@@ -40,7 +48,7 @@ impl ChunkCache {
             }
 
             // Cached data is now valid
-            self.hash = text.hash();
+            self.hash = Some(text.hash());
         }
         Ok(())
     }
