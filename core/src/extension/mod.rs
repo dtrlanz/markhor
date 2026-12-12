@@ -13,7 +13,7 @@ mod comp;
 mod extension_config;
 mod model_id;
 
-pub use comp::Comp;
+pub use comp::{Comp, CompFingerprint, ComponentType};
 pub use extension_config::ExtensionConfig;
 pub use model_id::ModelId;
 

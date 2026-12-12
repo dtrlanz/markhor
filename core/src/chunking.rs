@@ -22,6 +22,19 @@ pub trait Chunker: Send + Sync {
     ///   chunks within `source_text`.
     /// * `Err(ChunkerError)`: An error that occurred during chunking.
     fn chunk(&self, source_text: &str) -> Result<Vec<Range<usize>>, ChunkerError>;
+
+    /// Uniquely identifies the chunker's configuration.
+    ///
+    /// For any possible configuration affecting the chunker's output, this
+    /// method should return a unique string. The string need not be
+    /// parsable or human-readable. For example:
+    /// - A chunker with a single option for chunk length might simply return
+    ///   that number.
+    /// - A highly configurable chunker whose constructor takes a complex
+    ///   `Options` struct might return a hash of that struct.
+    /// - A chunker without any configurable options may return an empty
+    ///   string.
+    fn config_id(&self) -> String;
 }
 
 /// Errors that can occur during the chunking process.
@@ -73,6 +86,10 @@ pub(crate) mod test_chunker {
             }
 
             Ok(chunks)
+        }
+
+        fn config_id(&self) -> String {
+            format!("{}", self.chunk_size)
         }
     }
 
