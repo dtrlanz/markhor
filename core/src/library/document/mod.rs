@@ -16,6 +16,7 @@ use crate::{
     extension::Comp,
     library::{
         ATTACHMENTS_DIR, AccessLibraryError, Collection, HashValue, METADATA_EXTENSION, Tag,
+        document::cache::Cache,
     },
     markdown::{ToMarkdown, WITH_MILESTONES},
     permissions::{Permission, Restricted, normalize, permission_by_name},
@@ -37,6 +38,7 @@ pub struct Document {
     text: tokio::sync::OnceCell<Text>,
     metadata: DocumentMetadata,
     metadata_hash: std::sync::OnceLock<HashValue>,
+    cache: Cache,
     doc_cache: DocCache,
     chunker_cache: HashMap<String, HashMap<String, Vec<ChunkCache>>>,
 }
@@ -521,12 +523,15 @@ impl Document {
         let written = source.write_to(&mut file).await;
         drop(file);
 
+        let cache = Cache::new(&absolute_path, &collection).await;
+
         let mut doc = Self {
             absolute_path,
             collection,
             text: Text::new().into(),
             metadata,
             metadata_hash: Default::default(),
+            cache,
             doc_cache: Default::default(),
             chunker_cache: Default::default(),
         };
@@ -573,12 +578,15 @@ impl Document {
 
         let metadata =
             DocumentMetadata::from_path(&absolute_path, collection.default_permissions());
+        let cache = Cache::new(&absolute_path, &collection).await;
+
         let mut doc = Document {
             absolute_path,
             collection,
             text: Default::default(),
             metadata,
             metadata_hash: Default::default(),
+            cache,
             doc_cache: Default::default(),
             chunker_cache: Default::default(),
         };
