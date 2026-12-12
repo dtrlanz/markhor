@@ -24,7 +24,7 @@ impl ChunkCache {
         self.hash == text.hash()
     }
 
-    pub(super) fn validate<'a>(
+    pub(crate) fn validate<'a>(
         &mut self,
         text: &'a Text,
         chunker: &Comp<dyn Chunker>,
@@ -45,13 +45,13 @@ impl ChunkCache {
         Ok(())
     }
 
-    pub(super) fn retain_parts<'a>(&mut self, part_ids: impl IntoIterator<Item = &'a str>) {
+    fn retain_parts<'a>(&mut self, part_ids: impl IntoIterator<Item = &'a str>) {
         let part_ids: HashSet<_> = part_ids.into_iter().collect();
         self.parts
             .retain(|part_id, _| part_ids.contains(part_id.as_str()));
     }
 
-    pub(super) fn rechunk_part(
+    fn rechunk_part(
         &mut self,
         part: &Part,
         chunker: &Comp<dyn Chunker>,

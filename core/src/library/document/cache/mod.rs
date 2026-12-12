@@ -8,8 +8,9 @@ use tracing::debug;
 
 use crate::{
     extension::CompFingerprint,
-    library::{ATTACHMENTS_DIR, Collection, document::chunks::ChunkCache},
+    library::{ATTACHMENTS_DIR, Collection},
 };
+pub(crate) use chunks::{ChunkCache, ChunkData};
 
 mod chunks;
 

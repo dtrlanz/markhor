@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod cache;
+mod chunked;
 pub mod chunks;
 pub mod text;
 use chunks::{Chunk, ChunkCache, ChunkIdx, ChunkMut, Chunks, GetChunkError};

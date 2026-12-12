@@ -144,8 +144,8 @@ pub struct CompFingerprint {
     comp_discriminant: String,
 }
 
-impl From<Comp<dyn Chunker>> for CompFingerprint {
-    fn from(value: Comp<dyn Chunker>) -> Self {
+impl From<&Comp<dyn Chunker>> for CompFingerprint {
+    fn from(value: &Comp<dyn Chunker>) -> Self {
         Self {
             extension: value.extension().uri().to_string(),
             comp_type: ComponentType::Chunker,
