@@ -9,6 +9,95 @@ use crate::{
     },
 };
 
+pub struct Chunked<'a, T> {
+    pub(super) inner: ChunkedInner<T, &'a ChunkCache>,
+}
+
+impl<'a> Chunked<'a, &'a Text> {
+    pub fn chunks(&'a self) -> impl Iterator<Item = Chunk<'a>> {
+        self.inner
+            .content
+            .parts()
+            .iter()
+            .flat_map(move |part| self.inner.chunks_by_part(part))
+    }
+
+    pub fn part(&'a self, part_id: &str) -> Option<Chunked<'a, &'a Part>> {
+        let part = self
+            .inner
+            .content
+            .parts()
+            .iter()
+            .find(|p| p.id() == part_id)?;
+        Some(Chunked {
+            inner: ChunkedInner {
+                content: part,
+                cache: self.inner.cache,
+            },
+        })
+    }
+
+    pub fn parts(&'a self) -> impl Iterator<Item = Chunked<'a, &'a Part>> {
+        self.inner.content.parts().iter().map(move |part| Chunked {
+            inner: ChunkedInner {
+                content: part,
+                cache: self.inner.cache,
+            },
+        })
+    }
+}
+
+impl<'a> Chunked<'a, &'a Part> {
+    pub fn chunks(&'a self) -> impl Iterator<Item = Chunk<'a>> {
+        self.inner.chunks_by_part(self.inner.content)
+    }
+}
+
+pub struct ChunkedMut<'a, T> {
+    pub(super) inner: ChunkedInner<T, &'a mut ChunkCache>,
+}
+
+impl<'a> ChunkedMut<'a, &'a Text> {
+    pub fn chunks(&'a self) -> impl Iterator<Item = Chunk<'a>> {
+        self.inner
+            .content
+            .parts()
+            .iter()
+            .flat_map(move |part| self.inner.chunks_by_part(part))
+    }
+
+    pub fn part(&'a mut self, part_id: &str) -> Option<ChunkedMut<'a, &'a Part>> {
+        let part = self
+            .inner
+            .content
+            .parts()
+            .iter()
+            .find(|p| p.id() == part_id)?;
+        Some(ChunkedMut {
+            inner: ChunkedInner {
+                content: part,
+                cache: self.inner.cache,
+            },
+        })
+    }
+
+    // Limitation: cannot give out multiple &mut ChunkCache at the same time,
+    // so cannot iterate over parts mutably using this design
+    //
+    // pub fn parts(&'a mut self) -> impl Iterator<Item = ChunkedMut<'a, &'a Part>> {
+    //     self.inner
+    //         .content
+    //         .parts()
+    //         .iter()
+    //         .map(move |part| ChunkedMut {
+    //             inner: ChunkedInner {
+    //                 content: part,
+    //                 cache: self.inner.cache,
+    //             },
+    //         })
+    // }
+}
+
 pub(crate) struct ChunkedInner<T, U> {
     pub(super) content: T,
     pub(super) cache: U,
