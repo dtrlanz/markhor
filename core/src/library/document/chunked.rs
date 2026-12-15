@@ -41,7 +41,7 @@ pub(super) async fn chunked_text<'a>(
 ) -> Result<ChunkedInner<&'a Text, &'a mut ChunkCache>, ChunkerError> {
     let chunker_id = CompFingerprint::from(chunker);
     let cache = cache.chunks(chunker_id).await;
-    cache.validate(text, chunker)?;
+    cache.make_valid(text, chunker)?;
     Ok(ChunkedInner {
         content: text,
         cache,
@@ -58,7 +58,7 @@ mod tests {
             .try_into()
             .unwrap();
         let mut cache = ChunkCache::default();
-        cache.validate(text, &chunker).unwrap();
+        cache.make_valid(text, &chunker).unwrap();
         cache
     }
 

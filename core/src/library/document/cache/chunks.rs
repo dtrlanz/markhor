@@ -32,7 +32,7 @@ impl ChunkCache {
             .expect("ChunkCache should have been validated before accessing chunks")
     }
 
-    pub(crate) fn validate<'a>(
+    pub(crate) fn make_valid<'a>(
         &mut self,
         text: &'a Text,
         chunker: &Comp<dyn Chunker>,
