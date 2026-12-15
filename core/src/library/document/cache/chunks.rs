@@ -44,7 +44,7 @@ impl ChunkCache {
             // Re-chunk existing text parts, retaining data only for unchanged
             // chunks
             for part in text.parts() {
-                self.rechunk_part(part, chunker);
+                self.rechunk_part(part, chunker)?;
             }
 
             // Cached data is now valid
