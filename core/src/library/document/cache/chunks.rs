@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
-};
+use std::{collections::HashMap, ops::Range};
 
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -10,14 +7,17 @@ use crate::{
     chunking::{Chunker, ChunkerError},
     embedding::Embedding,
     extension::Comp,
-    library::{HashValue, Part, Text},
+    library::{HashValue, Text},
 };
 
 #[derive(Debug, Clone, Default)]
 pub struct ChunkCache {
     /// Hash of the text this cache was last validated against; `None` if never validated.
     hash: Option<HashValue>,
-    parts: HashMap<String, Vec<ChunkData>>,
+    /// Chunks of all text parts, stored contiguously in text-part order.
+    chunks: Vec<ChunkData>,
+    /// Range of each text part's chunks within `chunks`.
+    parts: HashMap<String, Range<usize>>,
 }
 
 impl ChunkCache {
@@ -26,10 +26,11 @@ impl ChunkCache {
     }
 
     pub(crate) fn part(&self, part_id: &str) -> &[ChunkData] {
-        self.parts
+        let range = self
+            .parts
             .get(part_id)
-            .map(Vec::as_slice)
-            .expect("ChunkCache should have been validated before accessing chunks")
+            .expect("ChunkCache should have been validated before accessing chunks");
+        &self.chunks[range.clone()]
     }
 
     pub(crate) fn make_valid<'a>(
@@ -37,59 +38,54 @@ impl ChunkCache {
         text: &'a Text,
         chunker: &Comp<dyn Chunker>,
     ) -> Result<(), ChunkerError> {
-        if !self.is_valid(text) {
-            // Delete cache for any text parts that no longer exist
-            self.retain_parts(text.parts().iter().map(|p| p.id()));
-
-            // Re-chunk existing text parts, retaining data only for unchanged
-            // chunks
-            for part in text.parts() {
-                self.rechunk_part(part, chunker)?;
-            }
-
-            // Cached data is now valid
-            self.hash = Some(text.hash());
+        if self.is_valid(text) {
+            return Ok(());
         }
-        Ok(())
-    }
 
-    fn retain_parts<'a>(&mut self, part_ids: impl IntoIterator<Item = &'a str>) {
-        let part_ids: HashSet<_> = part_ids.into_iter().collect();
-        self.parts
-            .retain(|part_id, _| part_ids.contains(part_id.as_str()));
-    }
-
-    fn rechunk_part(
-        &mut self,
-        part: &Part,
-        chunker: &Comp<dyn Chunker>,
-    ) -> Result<(), ChunkerError> {
-        let chunks = chunker.chunk(&part.content())?;
-        debug!(
-            "Generated {} chunks for text part '{}'",
-            chunks.len(),
-            part.id()
-        );
-        let mut cached_chunks = self
-            .parts
-            .entry(part.id().into())
-            .and_modify(|vec| vec.truncate(chunks.len()))
-            .or_insert_with(|| Vec::with_capacity(chunks.len()));
-
-        for (idx, range) in chunks.into_iter().enumerate() {
-            let chunk_text = &part.content()[range.clone()];
-            let hash = HashValue::from(chunk_text);
-            if idx < cached_chunks.len() {
-                // Chunk has been cached before; check equality
-                if cached_chunks[idx].range != range || cached_chunks[idx].hash != hash {
-                    // Cache is outdated, update & drop invalid embeddings
-                    cached_chunks[idx] = ChunkData::new(range, hash);
-                }
-            } else {
-                // New chunk, add to cache
-                cached_chunks.push(ChunkData::new(range, hash));
-            }
+        // Chunk everything before modifying the cache, so a chunker error
+        // leaves it untouched
+        let mut new_ranges = Vec::with_capacity(text.parts().len());
+        for part in text.parts() {
+            let ranges = chunker.chunk(&part.content())?;
+            debug!(
+                "Generated {} chunks for text part '{}'",
+                ranges.len(),
+                part.id()
+            );
+            new_ranges.push(ranges);
         }
+
+        // Rebuild the flat chunk list, moving over cached chunks whose range
+        // and hash are unchanged so their embeddings are kept. Chunks of
+        // deleted parts are not carried over.
+        let mut old_chunks: Vec<Option<ChunkData>> = std::mem::take(&mut self.chunks)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let old_parts = std::mem::take(&mut self.parts);
+
+        let mut chunks = Vec::new();
+        let mut parts = HashMap::with_capacity(text.parts().len());
+        for (part, ranges) in text.parts().iter().zip(new_ranges) {
+            let content = part.content();
+            let old_range = old_parts.get(part.id()).cloned().unwrap_or(0..0);
+            let old_part_chunks = &mut old_chunks[old_range];
+
+            let start = chunks.len();
+            for (idx, range) in ranges.into_iter().enumerate() {
+                let hash = HashValue::from(&content[range.clone()]);
+                let reused = old_part_chunks
+                    .get_mut(idx)
+                    .and_then(Option::take)
+                    .filter(|c| c.range == range && c.hash == hash);
+                chunks.push(reused.unwrap_or_else(|| ChunkData::new(range, hash)));
+            }
+            parts.insert(part.id().to_string(), start..chunks.len());
+        }
+
+        self.chunks = chunks;
+        self.parts = parts;
+        self.hash = Some(text.hash());
         Ok(())
     }
 }
@@ -108,5 +104,125 @@ impl ChunkData {
             hash,
             embeddings: HashMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        chunking::test_chunker::FixedSizeChunkerExtension, extension::TryIntoComp, library::Part,
+    };
+
+    fn chunker() -> Comp<dyn Chunker> {
+        TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap()
+    }
+
+    fn text(parts: &[(&str, &str)]) -> Text {
+        parts
+            .iter()
+            .map(|(id, content)| Part::new(*id, *content))
+            .collect()
+    }
+
+    fn cache_for(text: &Text) -> ChunkCache {
+        let mut cache = ChunkCache::default();
+        cache.make_valid(text, &chunker()).unwrap();
+        cache
+    }
+
+    fn tag(cache: &mut ChunkCache, part_id: &str, idx: usize) {
+        let range = cache.parts[part_id].clone();
+        cache.chunks[range.start + idx]
+            .embeddings
+            .insert("m".into(), Embedding(vec![1.0]));
+    }
+
+    fn is_tagged(cache: &ChunkCache, part_id: &str, idx: usize) -> bool {
+        cache.part(part_id)[idx].embeddings.contains_key("m")
+    }
+
+    fn contents(text: &Text, cache: &ChunkCache, part_id: &str) -> Vec<String> {
+        let source = text
+            .parts()
+            .iter()
+            .find(|p| p.id() == part_id)
+            .unwrap()
+            .content()
+            .to_string();
+        cache
+            .part(part_id)
+            .iter()
+            .map(|c| source[c.range.clone()].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn edit_to_one_part_keeps_embeddings_of_other_parts() {
+        let original = text(&[("a", "hello world"), ("b", "xyz")]);
+        let mut cache = cache_for(&original);
+        tag(&mut cache, "b", 0);
+
+        let edited = text(&[("a", "hello there"), ("b", "xyz")]);
+        cache.make_valid(&edited, &chunker()).unwrap();
+
+        assert_eq!(contents(&edited, &cache, "b"), vec!["xyz"]);
+        assert!(is_tagged(&cache, "b", 0));
+    }
+
+    #[test]
+    fn changed_chunk_is_reset_while_unchanged_neighbours_keep_embeddings() {
+        let original = text(&[("a", "aaaaabbbbb")]);
+        let mut cache = cache_for(&original);
+        tag(&mut cache, "a", 0);
+        tag(&mut cache, "a", 1);
+
+        let edited = text(&[("a", "aaaaaccccc")]);
+        cache.make_valid(&edited, &chunker()).unwrap();
+
+        assert_eq!(contents(&edited, &cache, "a"), vec!["aaaaa", "ccccc"]);
+        assert!(is_tagged(&cache, "a", 0));
+        assert!(!is_tagged(&cache, "a", 1));
+    }
+
+    #[test]
+    fn resizing_a_part_does_not_disturb_neighbouring_parts() {
+        let original = text(&[("a", "hello world"), ("b", "xyz")]);
+        let mut cache = cache_for(&original);
+        tag(&mut cache, "a", 0);
+        tag(&mut cache, "b", 0);
+
+        let grown = text(&[("a", "hello world again"), ("b", "xyz")]);
+        cache.make_valid(&grown, &chunker()).unwrap();
+        assert_eq!(
+            contents(&grown, &cache, "a"),
+            vec!["hello", " worl", "d aga", "in"]
+        );
+        assert!(is_tagged(&cache, "a", 0));
+        assert_eq!(contents(&grown, &cache, "b"), vec!["xyz"]);
+        assert!(is_tagged(&cache, "b", 0));
+
+        let shrunk = text(&[("a", "hi"), ("b", "xyz")]);
+        cache.make_valid(&shrunk, &chunker()).unwrap();
+        assert_eq!(contents(&shrunk, &cache, "a"), vec!["hi"]);
+        assert_eq!(contents(&shrunk, &cache, "b"), vec!["xyz"]);
+        assert!(is_tagged(&cache, "b", 0));
+    }
+
+    #[test]
+    fn removed_part_is_dropped_and_remaining_parts_stay_correct() {
+        let original = text(&[("a", "hello"), ("b", "world!"), ("c", "xyz")]);
+        let mut cache = cache_for(&original);
+        tag(&mut cache, "c", 0);
+
+        let edited = text(&[("a", "hello"), ("c", "xyz")]);
+        cache.make_valid(&edited, &chunker()).unwrap();
+
+        assert!(!cache.parts.contains_key("b"));
+        assert_eq!(contents(&edited, &cache, "a"), vec!["hello"]);
+        assert_eq!(contents(&edited, &cache, "c"), vec!["xyz"]);
+        assert!(is_tagged(&cache, "c", 0));
     }
 }
