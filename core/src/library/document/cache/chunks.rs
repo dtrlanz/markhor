@@ -7,7 +7,7 @@ use crate::{
     chunking::{Chunker, ChunkerError},
     embedding::Embedding,
     extension::Comp,
-    library::{HashValue, Text},
+    library::{HashValue, TextData},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -21,7 +21,7 @@ pub struct ChunkCache {
 }
 
 impl ChunkCache {
-    pub fn is_valid(&self, text: &Text) -> bool {
+    pub fn is_valid(&self, text: &TextData) -> bool {
         self.hash == Some(text.hash())
     }
 
@@ -43,9 +43,9 @@ impl ChunkCache {
         (self.chunks.as_mut_slice(), &self.parts)
     }
 
-    pub(crate) fn make_valid<'a>(
+    pub(crate) fn make_valid(
         &mut self,
-        text: &'a Text,
+        text: &TextData,
         chunker: &Comp<dyn Chunker>,
     ) -> Result<(), ChunkerError> {
         if self.is_valid(text) {
@@ -76,7 +76,7 @@ impl ChunkCache {
 
         let mut chunks = Vec::new();
         let mut parts = HashMap::with_capacity(text.parts().len());
-        for (part, ranges) in text.parts().iter().zip(new_ranges) {
+        for (part, ranges) in text.parts().zip(new_ranges) {
             let content = part.content();
             let old_range = old_parts.get(part.id()).cloned().unwrap_or(0..0);
             let old_part_chunks = &mut old_chunks[old_range];
@@ -121,7 +121,8 @@ impl ChunkData {
 mod tests {
     use super::*;
     use crate::{
-        chunking::test_chunker::FixedSizeChunkerExtension, extension::TryIntoComp, library::Part,
+        chunking::test_chunker::FixedSizeChunkerExtension, extension::TryIntoComp,
+        library::PartData,
     };
 
     fn chunker() -> Comp<dyn Chunker> {
@@ -130,14 +131,14 @@ mod tests {
             .unwrap()
     }
 
-    fn text(parts: &[(&str, &str)]) -> Text {
+    fn text(parts: &[(&str, &str)]) -> TextData {
         parts
             .iter()
-            .map(|(id, content)| Part::new(*id, *content))
+            .map(|(id, content)| PartData::new(*id, *content))
             .collect()
     }
 
-    fn cache_for(text: &Text) -> ChunkCache {
+    fn cache_for(text: &TextData) -> ChunkCache {
         let mut cache = ChunkCache::default();
         cache.make_valid(text, &chunker()).unwrap();
         cache
@@ -154,10 +155,9 @@ mod tests {
         cache.part(part_id)[idx].embeddings.contains_key("m")
     }
 
-    fn contents(text: &Text, cache: &ChunkCache, part_id: &str) -> Vec<String> {
+    fn contents(text: &TextData, cache: &ChunkCache, part_id: &str) -> Vec<String> {
         let source = text
             .parts()
-            .iter()
             .find(|p| p.id() == part_id)
             .unwrap()
             .content()

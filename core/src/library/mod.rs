@@ -22,7 +22,9 @@ pub use document::{
     MetadataLocation,
     NewSource,
     Part,
+    PartData,
     Text,
+    TextData,
     chunks::{Chunk, ChunkMut},
 };
 pub use folder::{Folder, ReadEntry};

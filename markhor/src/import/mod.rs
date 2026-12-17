@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use markhor_core::{
-    library::{AccessLibraryError, Document, Folder, NewSource, Part},
+    library::{AccessLibraryError, Document, Folder, NewSource, PartData},
     ocr::{OcrError, OcrInput, OcrModel, OcrOptions, OcrPage, media_type_from_url},
     permissions::Permission,
 };
@@ -190,7 +190,7 @@ async fn store_text(
             attachments.push(rel);
         }
         match mode {
-            PageMode::PartPerPage => parts.push(Part::new(page.index.to_string(), markdown)),
+            PageMode::PartPerPage => parts.push(PartData::new(page.index.to_string(), markdown)),
             // The blank lines keep a page break from joining the blocks on either side of it.
             PageMode::Milestones => blocks.push(format!(
                 "<milestone unit=\"page\" n=\"{}\" />\n\n{}",
@@ -206,7 +206,7 @@ async fn store_text(
         }
     }
     if !blocks.is_empty() {
-        parts.push(Part::new("", blocks.join("\n\n")));
+        parts.push(PartData::new("", blocks.join("\n\n")));
     }
 
     let text = doc.text_mut().await?;
@@ -246,7 +246,7 @@ fn rewrite_image_link(markdown: &str, id: &str, target: &str) -> String {
 mod tests {
     use async_trait::async_trait;
     use markhor_core::{
-        library::{Collection, Part},
+        library::Collection,
         markdown::{ToMarkdown, WITH_MILESTONES},
         ocr::{OcrImage, OcrOutput},
     };
@@ -426,8 +426,7 @@ mod tests {
             .await
             .unwrap()
             .parts()
-            .iter()
-            .map(Part::content)
+            .map(|part| part.content())
             .collect();
         assert_eq!(contents, ["page one", "page two"]);
     }
@@ -448,7 +447,7 @@ mod tests {
 
         let reopened = collection.document("scan.png").await.unwrap();
         let text = reopened.text().await.unwrap();
-        let parts = text.parts();
+        let parts: Vec<_> = text.parts().collect();
         assert_eq!(parts.len(), 1);
         assert_eq!(
             parts[0].content(),
@@ -476,7 +475,10 @@ mod tests {
 
         let reopened = collection.document("scan.png").await.unwrap();
         let text = reopened.text().await.unwrap();
-        let html = text.parts()[0]
+        let html = text
+            .parts()
+            .next()
+            .unwrap()
             .content()
             .to_markdown(WITH_MILESTONES)
             .to_html();
@@ -503,7 +505,7 @@ mod tests {
 
         let reopened = collection.document("scan.png").await.unwrap();
         let text = reopened.text().await.unwrap();
-        let parts = text.parts();
+        let parts: Vec<_> = text.parts().collect();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].content(), "page one\n\npage two");
     }
@@ -533,7 +535,15 @@ mod tests {
         // Links are relative to the sidecar, which sits next to the document. Whatever target the
         // link is rewritten to, it must resolve to the stored image.
         let text = collection.document("scan.png").await.unwrap();
-        let markdown = text.text().await.unwrap().parts()[0].content().to_owned();
+        let markdown = text
+            .text()
+            .await
+            .unwrap()
+            .parts()
+            .next()
+            .unwrap()
+            .content()
+            .to_owned();
         let destinations = image_destinations(&markdown);
         assert_eq!(destinations.len(), 1);
         assert_eq!(
@@ -684,7 +694,7 @@ mod tests {
 
         let reopened = collection.document("scan.png").await.unwrap();
         let text = reopened.text().await.unwrap();
-        let targets = image_destinations(text.parts()[0].content());
+        let targets = image_destinations(text.parts().next().unwrap().content());
         assert_eq!(targets.len(), 2);
         assert_eq!(
             std::fs::read(collection.path().join(&targets[0])).unwrap(),
@@ -720,7 +730,7 @@ mod tests {
 
         let reopened = collection.document("my scan.png").await.unwrap();
         let text = reopened.text().await.unwrap();
-        let target = image_destinations(text.parts()[0].content());
+        let target = image_destinations(text.parts().next().unwrap().content());
         assert_eq!(target.len(), 1);
         assert_eq!(
             std::fs::read(collection.path().join(&target[0])).unwrap(),

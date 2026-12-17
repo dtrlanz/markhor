@@ -23,11 +23,10 @@ use crate::{
 };
 
 mod cache;
-mod chunked;
 pub mod chunks;
 pub mod text;
 use chunks::{Chunk, ChunkCache, ChunkIdx, ChunkMut, Chunks, GetChunkError};
-pub use text::{Part, Text};
+pub use text::{Part, PartData, Text, TextData};
 
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -36,7 +35,7 @@ pub struct Document {
 
     /// Collection owning this document
     collection: Collection,
-    text: tokio::sync::OnceCell<Text>,
+    text: tokio::sync::OnceCell<TextData>,
     metadata: DocumentMetadata,
     metadata_hash: std::sync::OnceLock<HashValue>,
     cache: Cache,
@@ -97,11 +96,15 @@ impl Document {
         std::iter::empty()
     }
 
-    pub async fn text(&self) -> Result<&Text, AccessLibraryError> {
-        Ok(self.text.get_or_init(|| async { unimplemented!() }).await)
+    pub async fn text(&self) -> Result<Text<'_>, AccessLibraryError> {
+        Ok(self
+            .text
+            .get_or_init(|| async { unimplemented!() })
+            .await
+            .view())
     }
 
-    pub async fn text_mut(&mut self) -> Result<&mut Text, AccessLibraryError> {
+    pub async fn text_mut(&mut self) -> Result<&mut TextData, AccessLibraryError> {
         Ok(self.text.get_mut().unwrap())
     }
 
@@ -178,11 +181,11 @@ impl Document {
 
         if !chunker_cache_is_valid {
             // Delete cache for any text parts that no longer exist
-            let text_part_ids: Vec<_> = text.parts().iter().map(|p| p.id()).collect();
+            let text_part_ids: Vec<_> = text.part_data().iter().map(|p| p.id()).collect();
             chunker_cache.retain(|text_id, _| text_part_ids.contains(&text_id.as_str()));
 
             // Re-chunk existing text parts
-            for part in text.parts() {
+            for part in text.part_data() {
                 let cached_chunks = chunker_cache.entry(part.id().into()).or_default();
                 part.validate_cached_chunks(chunker, cached_chunks)?;
             }
@@ -197,7 +200,7 @@ impl Document {
 
         Ok(Chunks {
             chunker_id: chunker.metadata_id(),
-            text_parts: text.parts(),
+            text_parts: text.part_data(),
             data: chunker_cache,
             chunk_idx: 0,
         })
@@ -222,7 +225,7 @@ impl Document {
             // Same issue and solution as in `chunks()`
             todo!("Handle error when loading text for chunks");
         }
-        let text_parts = self.text.get().unwrap().parts();
+        let text_parts = self.text.get().unwrap().part_data();
 
         let with_text_part = self
             .chunker_cache
@@ -231,7 +234,7 @@ impl Document {
             .iter_mut()
             .map(|(text_id, chunks)| {
                 let part = text_parts.iter().find(|p| p.id() == text_id).unwrap();
-                (text_id, part.as_str(), chunks)
+                (text_id, part.content(), chunks)
             });
         let chunk_parts = with_text_part.flat_map(|(text_id, text, chunks)| {
             chunks
@@ -268,7 +271,7 @@ impl Document {
                 );
                 GetChunkError::NoSuchTextPart(idx.text_part_id.clone())
             })?
-            .parts()
+            .part_data()
             .iter()
             .find(|p| p.id() == &idx.text_part_id)
             .ok_or_else(|| GetChunkError::NoSuchTextPart(idx.text_part_id.clone()))?;
@@ -289,7 +292,7 @@ impl Document {
             })
             .and_then(|chunk_cache| {
                 Ok(Chunk {
-                    text: text_part.as_str(),
+                    text: text_part.content(),
                     data: chunk_cache,
                     idx,
                 })
@@ -309,7 +312,7 @@ impl Document {
                 );
                 GetChunkError::NoSuchTextPart(idx.text_part_id.clone())
             })?
-            .parts()
+            .part_data()
             .iter()
             .find(|p| p.id() == &idx.text_part_id)
             .ok_or_else(|| GetChunkError::NoSuchTextPart(idx.text_part_id.clone()))?;
@@ -330,7 +333,7 @@ impl Document {
             })
             .and_then(|chunk_cache| {
                 Ok(ChunkMut {
-                    text: text_part.as_str(),
+                    text: text_part.content(),
                     data: chunk_cache,
                     idx,
                 })
@@ -529,7 +532,7 @@ impl Document {
         let mut doc = Self {
             absolute_path,
             collection,
-            text: Text::new().into(),
+            text: TextData::new().into(),
             metadata,
             metadata_hash: Default::default(),
             cache,
@@ -720,7 +723,7 @@ impl Document {
         // However, the current implementation still loads the text content and some of the cache
         // immediately, so we're getting the worst of both worlds.
         // TODO: Be lazy
-        let mut text = Text::new();
+        let mut text = TextData::new();
         text.import(text_import.as_deref(), self.metadata.doc_parts.as_deref());
         self.text = text.into();
 
@@ -1149,7 +1152,7 @@ pub(crate) struct ExtensionCache {
 mod tests {
     use super::*;
     use crate::extension::TryIntoComp;
-    use crate::library::document::text::Part;
+    use crate::library::document::text::PartData;
     use crate::library::fs_test_utils::{TempTree, fs_tree};
     use crate::permissions::ON_DEVICE;
     use crate::{chunking::test_chunker::FixedSizeChunkerExtension, embedding::Embedding};
@@ -1282,7 +1285,7 @@ extensions:
         let initial_text_hash = text.hash();
 
         // Update text and check that hashes change
-        text.parts_mut()[0].push_str("!");
+        text.parts_mut()[0].content_mut().push_str("!");
         let updated_text_hash = text.hash();
         let updated_doc_hash = doc.doc_hash().await.unwrap();
 
@@ -1503,9 +1506,12 @@ extensions:
         // Set metadata to have multiple text parts
         doc.metadata.doc_parts = Some("not-none".to_string());
         // Set text parts
-        let text: Text = vec![Part::new("part1", "Hello"), Part::new("part2", "world")]
-            .into_iter()
-            .collect();
+        let text: TextData = vec![
+            PartData::new("part1", "Hello"),
+            PartData::new("part2", "world"),
+        ]
+        .into_iter()
+        .collect();
         doc.text = text.into();
 
         // Save

@@ -8,12 +8,12 @@ use thiserror::Error;
 
 use crate::{
     embedding::Embedding,
-    library::{HashValue, document::text::Part},
+    library::{HashValue, document::text::PartData},
 };
 
 pub struct Chunks<'a> {
     pub(crate) chunker_id: String,
-    pub(crate) text_parts: &'a [Part],
+    pub(crate) text_parts: &'a [PartData],
     pub(crate) data: &'a HashMap<String, Vec<ChunkCache>>,
     pub(crate) chunk_idx: usize,
 }
@@ -36,7 +36,7 @@ impl<'a> Iterator for Chunks<'a> {
         let chunk_data = &chunks[self.chunk_idx];
         let chunk = Chunk {
             data: chunk_data,
-            text: part.as_str(),
+            text: part.content(),
             idx: ChunkIdx {
                 chunker_id: self.chunker_id.clone(),
                 text_part_id: text_id.to_string(),
