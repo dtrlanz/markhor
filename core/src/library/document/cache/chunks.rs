@@ -33,6 +33,16 @@ impl ChunkCache {
         &self.chunks[range.clone()]
     }
 
+    pub(crate) fn chunks_and_index(&self) -> (&[ChunkData], &HashMap<String, Range<usize>>) {
+        (self.chunks.as_slice(), &self.parts)
+    }
+
+    pub(crate) fn chunks_and_index_mut(
+        &mut self,
+    ) -> (&mut [ChunkData], &HashMap<String, Range<usize>>) {
+        (self.chunks.as_mut_slice(), &self.parts)
+    }
+
     pub(crate) fn make_valid<'a>(
         &mut self,
         text: &'a Text,
