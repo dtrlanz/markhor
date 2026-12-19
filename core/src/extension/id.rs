@@ -184,7 +184,7 @@ impl<T: FingerprintKind + ?Sized> From<&Comp<T>> for Id {
 }
 
 impl<T: FingerprintKind + ?Sized> TryFrom<Id> for Id<T> {
-    type Error = WrongIdType;
+    type Error = TryFromIdError;
 
     fn try_from(id: Id) -> Result<Self, Self::Error> {
         match id.kind {
@@ -193,7 +193,7 @@ impl<T: FingerprintKind + ?Sized> TryFrom<Id> for Id<T> {
                 kind: id.kind,
                 _marker: PhantomData,
             }),
-            found => Err(WrongIdType {
+            found => Err(TryFromIdError {
                 expected: T::COMPONENT_KIND,
                 found,
             }),
@@ -255,13 +255,13 @@ impl<T: ?Sized> Id<T> {
 
 /// Error from converting an `Id` to a more specific kind.
 #[derive(Debug)]
-pub struct WrongIdType {
+pub struct TryFromIdError {
     pub expected: ComponentKind,
     /// `None` if the id is for an extension.
     pub found: Option<ComponentKind>,
 }
 
-impl fmt::Display for WrongIdType {
+impl fmt::Display for TryFromIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.found {
             Some(found) => write!(f, "expected a {} id, found a {found} id", self.expected),
@@ -270,7 +270,7 @@ impl fmt::Display for WrongIdType {
     }
 }
 
-impl std::error::Error for WrongIdType {}
+impl std::error::Error for TryFromIdError {}
 
 /// Lowercase ASCII alphanumerics; every other run of characters becomes a single `-`.
 fn slug(s: &str) -> String {
