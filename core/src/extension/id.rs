@@ -46,11 +46,11 @@ impl Identity {
         &self.text[self.name_end..]
     }
 
-    fn hash_hex(&self, component_type: &str) -> String {
+    fn hash_hex(&self, kind: &str) -> String {
         let mut hasher = Sha256::new();
         for field in [
             self.extension_uri().as_bytes(),
-            component_type.as_bytes(),
+            kind.as_bytes(),
             self.discriminant().as_bytes(),
         ] {
             hasher.update((field.len() as u64).to_le_bytes());
@@ -119,16 +119,16 @@ impl FingerprintKind for dyn EmbeddingModel {
 pub struct Id<C: ?Sized = AnyComponent> {
     identity: Identity,
     /// `None` for extensions.
-    component_type: Option<ComponentKind>,
-    kind: PhantomData<fn() -> C>,
+    kind: Option<ComponentKind>,
+    _marker: PhantomData<fn() -> C>,
 }
 
 impl<C: ?Sized> Clone for Id<C> {
     fn clone(&self) -> Self {
         Self {
             identity: self.identity.clone(),
-            component_type: self.component_type,
-            kind: PhantomData,
+            kind: self.kind,
+            _marker: PhantomData,
         }
     }
 }
@@ -137,14 +137,14 @@ impl<C: ?Sized> fmt::Debug for Id<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Id")
             .field("identity", &self.identity)
-            .field("component_type", &self.component_type)
+            .field("kind", &self.kind)
             .finish()
     }
 }
 
 impl<C: ?Sized> PartialEq for Id<C> {
     fn eq(&self, other: &Self) -> bool {
-        self.identity == other.identity && self.component_type == other.component_type
+        self.identity == other.identity && self.kind == other.kind
     }
 }
 
@@ -153,7 +153,7 @@ impl<C: ?Sized> Eq for Id<C> {}
 impl<C: ?Sized> Hash for Id<C> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.identity.hash(state);
-        self.component_type.hash(state);
+        self.kind.hash(state);
     }
 }
 
@@ -161,8 +161,8 @@ impl<C: FingerprintKind + ?Sized> From<&Comp<C>> for Id<C> {
     fn from(comp: &Comp<C>) -> Self {
         Self {
             identity: Identity::new(&**comp.extension(), &C::discriminant(comp)),
-            component_type: Some(C::COMPONENT_KIND),
-            kind: PhantomData,
+            kind: Some(C::COMPONENT_KIND),
+            _marker: PhantomData,
         }
     }
 }
@@ -171,8 +171,8 @@ impl<C: FingerprintKind + ?Sized> From<Id<C>> for Id {
     fn from(id: Id<C>) -> Self {
         Self {
             identity: id.identity,
-            component_type: id.component_type,
-            kind: PhantomData,
+            kind: id.kind,
+            _marker: PhantomData,
         }
     }
 }
@@ -187,11 +187,11 @@ impl<C: FingerprintKind + ?Sized> TryFrom<Id> for Id<C> {
     type Error = WrongIdType;
 
     fn try_from(id: Id) -> Result<Self, Self::Error> {
-        match id.component_type {
+        match id.kind {
             Some(found) if found == C::COMPONENT_KIND => Ok(Self {
                 identity: id.identity,
-                component_type: id.component_type,
-                kind: PhantomData,
+                kind: id.kind,
+                _marker: PhantomData,
             }),
             found => Err(WrongIdType {
                 expected: C::COMPONENT_KIND,
@@ -205,8 +205,8 @@ impl From<&dyn Extension> for Id<dyn Extension> {
     fn from(extension: &dyn Extension) -> Self {
         Self {
             identity: Identity::new(extension, ""),
-            component_type: None,
-            kind: PhantomData,
+            kind: None,
+            _marker: PhantomData,
         }
     }
 }
@@ -214,28 +214,25 @@ impl From<&dyn Extension> for Id<dyn Extension> {
 impl<C: ?Sized> Id<C> {
     /// `None` for extensions.
     pub fn kind(&self) -> Option<ComponentKind> {
-        self.component_type
+        self.kind
     }
 
     /// Readable, filesystem-safe alias that is unique in practice.
     ///
-    /// Format: `{extension name}-{component type}-{discriminant}-{hash}`, where the
-    /// discriminant is truncated and the hash is derived from the full URI, type, and
+    /// Format: `{extension name}-{kind}-{discriminant}-{hash}`, where the
+    /// discriminant is truncated and the hash is derived from the full URI, kind, and
     /// discriminant. Empty parts are omitted, so extensions get `{extension name}-{hash}`.
     pub fn full_alias(&self) -> String {
-        let component_type = self
-            .component_type
-            .map(|t| t.to_string())
-            .unwrap_or_default();
+        let kind = self.kind.map(|t| t.to_string()).unwrap_or_default();
         let readable = join_parts([
             slug(self.identity.extension_name()),
-            component_type.clone(),
+            kind.clone(),
             truncate_slug(self.identity.discriminant(), MAX_DISCRIMINANT_ALIAS_LEN),
         ]);
-        format!("{readable}-{}", self.identity.hash_hex(&component_type))
+        format!("{readable}-{}", self.identity.hash_hex(&kind))
     }
 
-    /// Readable, filesystem-safe alias without a type tag or hash.
+    /// Readable, filesystem-safe alias without a kind tag or hash.
     ///
     /// Format: `{extension name}-{discriminant}`, or just the extension name if the
     /// discriminant is empty. Distinct ids can share a short alias, so callers must check
@@ -246,7 +243,7 @@ impl<C: ?Sized> Id<C> {
             slug(self.identity.discriminant()),
         ]);
         if alias.is_empty() {
-            self.component_type
+            self.kind
                 .map_or_else(|| "extension".to_string(), |t| t.to_string())
         } else {
             alias

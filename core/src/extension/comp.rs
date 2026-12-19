@@ -59,8 +59,8 @@ impl<T: ?Sized + 'static> Comp<T> {
 
             // `Comp` is never constructed with anything other than extension components. If we
             // end up here, we've made a mistake somewhere in the code that constructs `Comp`s,
-            // or we need to update the above matches to include a new component type.
-            _ => unreachable!("Non-existent component type: {:?}", t_id),
+            // or we need to update the above matches to include a new component kind.
+            _ => unreachable!("Non-existent component kind: {:?}", t_id),
         }
     }
 
