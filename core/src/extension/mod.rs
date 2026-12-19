@@ -11,11 +11,11 @@ use thiserror::Error;
 
 mod comp;
 mod extension_config;
-mod fingerprint;
+mod id;
 mod model_id;
 
 pub use comp::{Comp, ComponentType};
-pub use fingerprint::{AnyComponent, Fingerprint, FingerprintKind, WrongFingerprintType};
+pub use id::{AnyComponent, FingerprintKind, Id, WrongIdType};
 pub use extension_config::ExtensionConfig;
 pub use model_id::ModelId;
 
