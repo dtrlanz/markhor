@@ -217,12 +217,13 @@ impl<T: ?Sized> Id<T> {
         self.kind
     }
 
-    /// Readable, filesystem-safe alias that is unique in practice.
+    /// Readable, filesystem-safe alias that includes a hash, so distinct ids are very
+    /// unlikely to share one.
     ///
     /// Format: `{extension name}-{kind}-{key}-{hash}`, where the
     /// key is truncated and the hash is derived from the full URI, kind, and
     /// key. Empty parts are omitted, so extensions get `{extension name}-{hash}`.
-    pub fn full_alias(&self) -> String {
+    pub fn hashed_alias(&self) -> String {
         let kind = self.kind.map(|t| t.to_string()).unwrap_or_default();
         let readable = join_parts([
             slug(self.identity.extension_name()),
@@ -232,12 +233,13 @@ impl<T: ?Sized> Id<T> {
         format!("{readable}-{}", self.identity.hash_hex(&kind))
     }
 
-    /// Readable, filesystem-safe alias without a kind tag or hash.
+    /// Readable, filesystem-safe alias without a kind tag or hash. It is lossy: distinct
+    /// ids can produce the same alias, so callers must check for collisions before using
+    /// it as a key.
     ///
     /// Format: `{extension name}-{key}`, or just the extension name if the
-    /// key is empty. Distinct ids can share a short alias, so callers must check
-    /// for collisions if they use it as a key.
-    pub fn short_alias(&self) -> String {
+    /// key is empty.
+    pub fn lossy_alias(&self) -> String {
         let alias = join_parts([
             slug(self.identity.extension_name()),
             slug(self.identity.key()),
@@ -370,33 +372,33 @@ mod tests {
         let b = chunker_id("markhor://test/chunker", "10");
 
         assert_ne!(a, b);
-        assert_ne!(a.full_alias(), b.full_alias());
-        assert_ne!(a.short_alias(), b.short_alias());
+        assert_ne!(a.hashed_alias(), b.hashed_alias());
+        assert_ne!(a.lossy_alias(), b.lossy_alias());
     }
 
     #[test]
-    fn same_name_different_uri_shares_short_alias_but_not_full() {
+    fn same_name_different_uri_shares_lossy_alias_but_not_hashed() {
         let a = chunker_id("markhor://test/a", "5");
         let b = chunker_id("markhor://test/b", "5");
 
-        assert_eq!(a.short_alias(), b.short_alias());
-        assert_ne!(a.full_alias(), b.full_alias());
+        assert_eq!(a.lossy_alias(), b.lossy_alias());
+        assert_ne!(a.hashed_alias(), b.hashed_alias());
     }
 
     #[test]
-    fn short_alias_is_name_and_key() {
+    fn lossy_alias_is_name_and_key() {
         let with_config = chunker_id("markhor://test/chunker", "10");
         let without_config = chunker_id("markhor://test/chunker", "");
 
-        assert_eq!(with_config.short_alias(), "config-chunker-10");
-        assert_eq!(without_config.short_alias(), "config-chunker");
+        assert_eq!(with_config.lossy_alias(), "config-chunker-10");
+        assert_eq!(without_config.lossy_alias(), "config-chunker");
     }
 
     #[test]
-    fn full_alias_is_filesystem_safe_and_bounded() {
+    fn hashed_alias_is_filesystem_safe_and_bounded() {
         let config = format!("Some/Odd Config: v1.2 {}", "x".repeat(300));
         let id = chunker_id("markhor://test/chunker", &config);
-        let alias = id.full_alias();
+        let alias = id.hashed_alias();
 
         assert!(
             alias
@@ -417,7 +419,7 @@ mod tests {
         let id: Id = typed.into();
 
         assert_eq!(id.kind(), Some(ComponentKind::EmbeddingModel));
-        assert_eq!(id.short_alias(), "mock-embedder-mock");
+        assert_eq!(id.lossy_alias(), "mock-embedder-mock");
     }
 
     #[test]
@@ -459,22 +461,22 @@ mod tests {
     #[test]
     fn extension_alias_omits_kind_and_key() {
         let id = extension_id("markhor://test/ext");
-        let alias = id.full_alias();
+        let alias = id.hashed_alias();
 
         assert_eq!(id.kind(), None);
-        assert_eq!(id.short_alias(), "config-chunker");
+        assert_eq!(id.lossy_alias(), "config-chunker");
         let hash = alias
             .strip_prefix("config-chunker-")
-            .expect("full alias starts with the extension name");
+            .expect("hashed alias starts with the extension name");
         assert_eq!(hash.len(), HASH_HEX_LEN);
     }
 
     #[test]
-    fn extensions_with_same_name_differ_only_in_full_alias() {
+    fn extensions_with_same_name_differ_only_in_hashed_alias() {
         let a = extension_id("markhor://test/a");
         let b = extension_id("markhor://test/b");
 
-        assert_eq!(a.short_alias(), b.short_alias());
-        assert_ne!(a.full_alias(), b.full_alias());
+        assert_eq!(a.lossy_alias(), b.lossy_alias());
+        assert_ne!(a.hashed_alias(), b.hashed_alias());
     }
 }

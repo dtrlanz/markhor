@@ -57,7 +57,7 @@ impl Cache {
 
     fn chunk_cache_path(&self, chunker_id: &Id) -> PathBuf {
         self.cache_dir
-            .join(format!(".chunks_{}.yaml", chunker_id.full_alias()))
+            .join(format!(".chunks_{}.yaml", chunker_id.hashed_alias()))
     }
 
     pub async fn save(&self) -> Result<(), std::io::Error> {
