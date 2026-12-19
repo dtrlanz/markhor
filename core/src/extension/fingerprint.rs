@@ -2,11 +2,9 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
-    sync::Arc,
 };
 
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use super::{Comp, ComponentType, Extension};
 use crate::{chat::ChatModel, chunking::Chunker, embedding::EmbeddingModel};
@@ -27,7 +25,7 @@ struct Identity {
 }
 
 impl Identity {
-    fn new(extension: &Arc<dyn Extension>, discriminant: &str) -> Self {
+    fn new(extension: &dyn Extension, discriminant: &str) -> Self {
         let (uri, name) = (extension.uri(), extension.name());
         Self {
             text: [uri, name, discriminant].concat().into(),
@@ -114,13 +112,14 @@ impl FingerprintKind for dyn EmbeddingModel {
     }
 }
 
-/// Fingerprint of a component of kind `C`.
+/// Fingerprint of a component of kind `C`, or of an extension when `C` is `dyn Extension`.
 ///
-/// `C` guarantees the component kind at compile time. The default `AnyComponent` is the
-/// umbrella type for heterogeneous collections.
+/// `C` guarantees the kind at compile time. The default `AnyComponent` is the umbrella type
+/// for heterogeneous collections of components.
 pub struct Fingerprint<C: ?Sized = AnyComponent> {
     identity: Identity,
-    component_type: ComponentType,
+    /// `None` for extensions.
+    component_type: Option<ComponentType>,
     kind: PhantomData<fn() -> C>,
 }
 
@@ -161,8 +160,8 @@ impl<C: ?Sized> Hash for Fingerprint<C> {
 impl<C: FingerprintKind + ?Sized> From<&Comp<C>> for Fingerprint<C> {
     fn from(comp: &Comp<C>) -> Self {
         Self {
-            identity: Identity::new(comp.extension(), &C::discriminant(comp)),
-            component_type: C::COMPONENT_TYPE,
+            identity: Identity::new(&**comp.extension(), &C::discriminant(comp)),
+            component_type: Some(C::COMPONENT_TYPE),
             kind: PhantomData,
         }
     }
@@ -188,23 +187,33 @@ impl<C: FingerprintKind + ?Sized> TryFrom<Fingerprint> for Fingerprint<C> {
     type Error = WrongFingerprintType;
 
     fn try_from(fingerprint: Fingerprint) -> Result<Self, Self::Error> {
-        if fingerprint.component_type == C::COMPONENT_TYPE {
-            Ok(Self {
+        match fingerprint.component_type {
+            Some(found) if found == C::COMPONENT_TYPE => Ok(Self {
                 identity: fingerprint.identity,
                 component_type: fingerprint.component_type,
                 kind: PhantomData,
-            })
-        } else {
-            Err(WrongFingerprintType {
+            }),
+            found => Err(WrongFingerprintType {
                 expected: C::COMPONENT_TYPE,
-                found: fingerprint.component_type,
-            })
+                found,
+            }),
+        }
+    }
+}
+
+impl From<&dyn Extension> for Fingerprint<dyn Extension> {
+    fn from(extension: &dyn Extension) -> Self {
+        Self {
+            identity: Identity::new(extension, ""),
+            component_type: None,
+            kind: PhantomData,
         }
     }
 }
 
 impl<C: ?Sized> Fingerprint<C> {
-    pub fn component_type(&self) -> ComponentType {
+    /// `None` for extensions.
+    pub fn component_type(&self) -> Option<ComponentType> {
         self.component_type
     }
 
@@ -212,9 +221,12 @@ impl<C: ?Sized> Fingerprint<C> {
     ///
     /// Format: `{extension name}-{component type}-{discriminant}-{hash}`, where the
     /// discriminant is truncated and the hash is derived from the full URI, type, and
-    /// discriminant. Empty parts are omitted.
+    /// discriminant. Empty parts are omitted, so extensions get `{extension name}-{hash}`.
     pub fn full_alias(&self) -> String {
-        let component_type = self.component_type.to_string();
+        let component_type = self
+            .component_type
+            .map(|t| t.to_string())
+            .unwrap_or_default();
         let readable = join_parts([
             slug(self.identity.extension_name()),
             component_type.clone(),
@@ -234,19 +246,40 @@ impl<C: ?Sized> Fingerprint<C> {
             slug(self.identity.discriminant()),
         ]);
         if alias.is_empty() {
-            self.component_type.to_string()
+            self.component_type
+                .map_or_else(|| "extension".to_string(), |t| t.to_string())
         } else {
             alias
         }
     }
 }
 
-#[derive(Debug, Error)]
-#[error("expected a {expected} fingerprint, found a {found} fingerprint")]
+/// Error from converting a `Fingerprint` to a more specific kind.
+#[derive(Debug)]
 pub struct WrongFingerprintType {
     pub expected: ComponentType,
-    pub found: ComponentType,
+    /// `None` if the fingerprint is for an extension.
+    pub found: Option<ComponentType>,
 }
+
+impl fmt::Display for WrongFingerprintType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.found {
+            Some(found) => write!(
+                f,
+                "expected a {} fingerprint, found a {found} fingerprint",
+                self.expected
+            ),
+            None => write!(
+                f,
+                "expected a {} fingerprint, found an extension fingerprint",
+                self.expected
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WrongFingerprintType {}
 
 /// Lowercase ASCII alphanumerics; every other run of characters becomes a single `-`.
 fn slug(s: &str) -> String {
@@ -394,7 +427,10 @@ mod tests {
         let typed = Fingerprint::<dyn EmbeddingModel>::from(&embedder);
         let fingerprint: Fingerprint = typed.into();
 
-        assert_eq!(fingerprint.component_type(), ComponentType::EmbeddingModel);
+        assert_eq!(
+            fingerprint.component_type(),
+            Some(ComponentType::EmbeddingModel)
+        );
         assert_eq!(fingerprint.short_alias(), "mock-embedder-mock");
     }
 
@@ -411,7 +447,7 @@ mod tests {
 
         let err = Fingerprint::<dyn ChatModel>::try_from(umbrella).unwrap_err();
         assert_eq!(err.expected, ComponentType::ChatModel);
-        assert_eq!(err.found, ComponentType::Chunker);
+        assert_eq!(err.found, Some(ComponentType::Chunker));
     }
 
     #[test]
@@ -424,5 +460,35 @@ mod tests {
         let embedder = Fingerprint::from(&embedder_comp);
 
         assert_ne!(chunker, embedder);
+    }
+
+    fn extension_fingerprint(uri: &'static str) -> Fingerprint<dyn Extension> {
+        let extension = ConfigExtension {
+            uri,
+            config: String::new(),
+        };
+        Fingerprint::<dyn Extension>::from(&extension as &dyn Extension)
+    }
+
+    #[test]
+    fn extension_alias_omits_type_and_discriminant() {
+        let fingerprint = extension_fingerprint("markhor://test/ext");
+        let alias = fingerprint.full_alias();
+
+        assert_eq!(fingerprint.component_type(), None);
+        assert_eq!(fingerprint.short_alias(), "config-chunker");
+        let hash = alias
+            .strip_prefix("config-chunker-")
+            .expect("full alias starts with the extension name");
+        assert_eq!(hash.len(), HASH_HEX_LEN);
+    }
+
+    #[test]
+    fn extensions_with_same_name_differ_only_in_full_alias() {
+        let a = extension_fingerprint("markhor://test/a");
+        let b = extension_fingerprint("markhor://test/b");
+
+        assert_eq!(a.short_alias(), b.short_alias());
+        assert_ne!(a.full_alias(), b.full_alias());
     }
 }
