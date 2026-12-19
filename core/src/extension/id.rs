@@ -9,14 +9,14 @@ use sha2::{Digest, Sha256};
 use super::{Comp, ComponentKind, Extension};
 use crate::{chat::ChatModel, chunking::Chunker, embedding::EmbeddingModel};
 
-const MAX_DISCRIMINANT_ALIAS_LEN: usize = 32;
+const MAX_KEY_ALIAS_LEN: usize = 32;
 const HASH_HEX_LEN: usize = 16;
 
 /// Identity shared by all ids.
 ///
-/// The extension URI, extension name, and discriminant are stored concatenated in one
+/// The extension URI, extension name, and key are stored concatenated in one
 /// boxed string, with offsets marking the boundaries. Equality and hashing use the URI
-/// and discriminant only.
+/// and key only.
 #[derive(Debug, Clone)]
 struct Identity {
     text: Box<str>,
@@ -25,10 +25,10 @@ struct Identity {
 }
 
 impl Identity {
-    fn new(extension: &dyn Extension, discriminant: &str) -> Self {
+    fn new(extension: &dyn Extension, key: &str) -> Self {
         let (uri, name) = (extension.uri(), extension.name());
         Self {
-            text: [uri, name, discriminant].concat().into(),
+            text: [uri, name, key].concat().into(),
             uri_end: uri.len(),
             name_end: uri.len() + name.len(),
         }
@@ -42,7 +42,7 @@ impl Identity {
         &self.text[self.uri_end..self.name_end]
     }
 
-    fn discriminant(&self) -> &str {
+    fn key(&self) -> &str {
         &self.text[self.name_end..]
     }
 
@@ -51,7 +51,7 @@ impl Identity {
         for field in [
             self.extension_uri().as_bytes(),
             kind.as_bytes(),
-            self.discriminant().as_bytes(),
+            self.key().as_bytes(),
         ] {
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field);
@@ -65,7 +65,7 @@ impl Identity {
 
 impl PartialEq for Identity {
     fn eq(&self, other: &Self) -> bool {
-        self.extension_uri() == other.extension_uri() && self.discriminant() == other.discriminant()
+        self.extension_uri() == other.extension_uri() && self.key() == other.key()
     }
 }
 
@@ -74,7 +74,7 @@ impl Eq for Identity {}
 impl Hash for Identity {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.extension_uri().hash(state);
-        self.discriminant().hash(state);
+        self.key().hash(state);
     }
 }
 
@@ -85,21 +85,21 @@ pub struct AnyComponent;
 /// Component kinds that `Id` can be specialised to.
 pub trait FingerprintKind: 'static {
     const COMPONENT_KIND: ComponentKind;
-    fn discriminant(comp: &Comp<Self>) -> String;
+    fn key(comp: &Comp<Self>) -> String;
 }
 
 impl FingerprintKind for dyn Chunker {
     const COMPONENT_KIND: ComponentKind = ComponentKind::Chunker;
 
-    fn discriminant(comp: &Comp<Self>) -> String {
-        comp.config_id()
+    fn key(comp: &Comp<Self>) -> String {
+        comp.config_key()
     }
 }
 
 impl FingerprintKind for dyn ChatModel {
     const COMPONENT_KIND: ComponentKind = ComponentKind::ChatModel;
 
-    fn discriminant(comp: &Comp<Self>) -> String {
+    fn key(comp: &Comp<Self>) -> String {
         comp.model_name().to_string()
     }
 }
@@ -107,7 +107,7 @@ impl FingerprintKind for dyn ChatModel {
 impl FingerprintKind for dyn EmbeddingModel {
     const COMPONENT_KIND: ComponentKind = ComponentKind::EmbeddingModel;
 
-    fn discriminant(comp: &Comp<Self>) -> String {
+    fn key(comp: &Comp<Self>) -> String {
         comp.model_name().to_string()
     }
 }
@@ -160,7 +160,7 @@ impl<T: ?Sized> Hash for Id<T> {
 impl<T: FingerprintKind + ?Sized> From<&Comp<T>> for Id<T> {
     fn from(comp: &Comp<T>) -> Self {
         Self {
-            identity: Identity::new(&**comp.extension(), &T::discriminant(comp)),
+            identity: Identity::new(&**comp.extension(), &T::key(comp)),
             kind: Some(T::COMPONENT_KIND),
             _marker: PhantomData,
         }
@@ -219,28 +219,28 @@ impl<T: ?Sized> Id<T> {
 
     /// Readable, filesystem-safe alias that is unique in practice.
     ///
-    /// Format: `{extension name}-{kind}-{discriminant}-{hash}`, where the
-    /// discriminant is truncated and the hash is derived from the full URI, kind, and
-    /// discriminant. Empty parts are omitted, so extensions get `{extension name}-{hash}`.
+    /// Format: `{extension name}-{kind}-{key}-{hash}`, where the
+    /// key is truncated and the hash is derived from the full URI, kind, and
+    /// key. Empty parts are omitted, so extensions get `{extension name}-{hash}`.
     pub fn full_alias(&self) -> String {
         let kind = self.kind.map(|t| t.to_string()).unwrap_or_default();
         let readable = join_parts([
             slug(self.identity.extension_name()),
             kind.clone(),
-            truncate_slug(self.identity.discriminant(), MAX_DISCRIMINANT_ALIAS_LEN),
+            truncate_slug(self.identity.key(), MAX_KEY_ALIAS_LEN),
         ]);
         format!("{readable}-{}", self.identity.hash_hex(&kind))
     }
 
     /// Readable, filesystem-safe alias without a kind tag or hash.
     ///
-    /// Format: `{extension name}-{discriminant}`, or just the extension name if the
-    /// discriminant is empty. Distinct ids can share a short alias, so callers must check
+    /// Format: `{extension name}-{key}`, or just the extension name if the
+    /// key is empty. Distinct ids can share a short alias, so callers must check
     /// for collisions if they use it as a key.
     pub fn short_alias(&self) -> String {
         let alias = join_parts([
             slug(self.identity.extension_name()),
-            slug(self.identity.discriminant()),
+            slug(self.identity.key()),
         ]);
         if alias.is_empty() {
             self.kind
@@ -320,7 +320,7 @@ mod tests {
             Ok(vec![])
         }
 
-        fn config_id(&self) -> String {
+        fn config_key(&self) -> String {
             self.0.clone()
         }
     }
@@ -342,7 +342,7 @@ mod tests {
         }
 
         fn description(&self) -> &str {
-            "Chunker with a configurable config id"
+            "Chunker with a configurable config key"
         }
 
         fn chunkers(&self) -> Vec<Box<dyn Chunker>> {
@@ -384,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn short_alias_is_name_and_discriminant() {
+    fn short_alias_is_name_and_key() {
         let with_config = chunker_id("markhor://test/chunker", "10");
         let without_config = chunker_id("markhor://test/chunker", "");
 
@@ -409,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn embedding_id_uses_model_name_as_discriminant() {
+    fn embedding_id_uses_model_name_as_key() {
         let embedder: Comp<dyn EmbeddingModel> = TryIntoComp(MockEmbedderExtension::new(vec!["a"]))
             .try_into()
             .unwrap();
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn different_kinds_with_same_uri_and_discriminant_are_distinct() {
+    fn different_kinds_with_same_uri_and_key_are_distinct() {
         let chunker = chunker_id("markhor://embedder/mock", "mock");
         let embedder_comp: Comp<dyn EmbeddingModel> =
             TryIntoComp(MockEmbedderExtension::new(vec!["a"]))
@@ -457,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn extension_alias_omits_type_and_discriminant() {
+    fn extension_alias_omits_kind_and_key() {
         let id = extension_id("markhor://test/ext");
         let alias = id.full_alias();
 

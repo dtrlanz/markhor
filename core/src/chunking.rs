@@ -34,7 +34,7 @@ pub trait Chunker: Send + Sync {
     ///   `Options` struct might return a hash of that struct.
     /// - A chunker without any configurable options may return an empty
     ///   string.
-    fn config_id(&self) -> String;
+    fn config_key(&self) -> String;
 }
 
 /// Errors that can occur during the chunking process.
@@ -88,7 +88,7 @@ pub(crate) mod test_chunker {
             Ok(chunks)
         }
 
-        fn config_id(&self) -> String {
+        fn config_key(&self) -> String {
             format!("{}", self.chunk_size)
         }
     }

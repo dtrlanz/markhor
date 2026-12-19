@@ -120,7 +120,7 @@ impl Chunker for PlainTextChunker {
         Ok(chunks)
     }
 
-    fn config_id(&self) -> String {
+    fn config_key(&self) -> String {
         format!("{}", self.chunk_size())
     }
 }
