@@ -11,9 +11,14 @@ use thiserror::Error;
 
 mod comp;
 mod extension_config;
+mod fingerprint;
 mod model_id;
 
-pub use comp::{Comp, CompFingerprint, ComponentType};
+pub use comp::{Comp, ComponentType};
+pub use fingerprint::{
+    ChatModelFingerprint, ChunkerFingerprint, EmbeddingModelFingerprint, Fingerprint,
+    WrongFingerprintType,
+};
 pub use extension_config::ExtensionConfig;
 pub use model_id::ModelId;
 

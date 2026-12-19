@@ -137,23 +137,6 @@ impl Display for ComponentType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CompFingerprint {
-    extension: String,
-    comp_type: ComponentType,
-    comp_discriminant: String,
-}
-
-impl From<&Comp<dyn Chunker>> for CompFingerprint {
-    fn from(value: &Comp<dyn Chunker>) -> Self {
-        Self {
-            extension: value.extension().uri().to_string(),
-            comp_type: ComponentType::Chunker,
-            comp_discriminant: value.config_id(),
-        }
-    }
-}
-
 /// Utility for constructing `Comp<dyn ___>` directly without a `Session`.
 ///
 /// Useful when you need `Comp`s for unit tests.
