@@ -16,30 +16,44 @@ const HASH_HEX_LEN: usize = 16;
 
 /// Identity shared by all typed fingerprints.
 ///
-/// Equality and hashing use the extension URI and discriminant only. The
-/// extension name is kept for alias derivation.
+/// The extension URI, extension name, and discriminant are stored concatenated in one
+/// boxed string, with offsets marking the boundaries. Equality and hashing use the URI
+/// and discriminant only.
 #[derive(Debug, Clone)]
 struct Identity {
-    extension_uri: String,
-    extension_name: String,
-    discriminant: String,
+    text: Box<str>,
+    uri_end: usize,
+    name_end: usize,
 }
 
 impl Identity {
-    fn new(extension: &Arc<dyn Extension>, discriminant: String) -> Self {
+    fn new(extension: &Arc<dyn Extension>, discriminant: &str) -> Self {
+        let (uri, name) = (extension.uri(), extension.name());
         Self {
-            extension_uri: extension.uri().to_string(),
-            extension_name: extension.name().to_string(),
-            discriminant,
+            text: [uri, name, discriminant].concat().into(),
+            uri_end: uri.len(),
+            name_end: uri.len() + name.len(),
         }
+    }
+
+    fn extension_uri(&self) -> &str {
+        &self.text[..self.uri_end]
+    }
+
+    fn extension_name(&self) -> &str {
+        &self.text[self.uri_end..self.name_end]
+    }
+
+    fn discriminant(&self) -> &str {
+        &self.text[self.name_end..]
     }
 
     fn hash_hex(&self, component_type: &str) -> String {
         let mut hasher = Sha256::new();
         for field in [
-            self.extension_uri.as_bytes(),
+            self.extension_uri().as_bytes(),
             component_type.as_bytes(),
-            self.discriminant.as_bytes(),
+            self.discriminant().as_bytes(),
         ] {
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field);
@@ -53,7 +67,7 @@ impl Identity {
 
 impl PartialEq for Identity {
     fn eq(&self, other: &Self) -> bool {
-        self.extension_uri == other.extension_uri && self.discriminant == other.discriminant
+        self.extension_uri() == other.extension_uri() && self.discriminant() == other.discriminant()
     }
 }
 
@@ -61,8 +75,8 @@ impl Eq for Identity {}
 
 impl Hash for Identity {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.extension_uri.hash(state);
-        self.discriminant.hash(state);
+        self.extension_uri().hash(state);
+        self.discriminant().hash(state);
     }
 }
 
@@ -147,7 +161,7 @@ impl<C: ?Sized> Hash for Fingerprint<C> {
 impl<C: FingerprintKind + ?Sized> From<&Comp<C>> for Fingerprint<C> {
     fn from(comp: &Comp<C>) -> Self {
         Self {
-            identity: Identity::new(comp.extension(), C::discriminant(comp)),
+            identity: Identity::new(comp.extension(), &C::discriminant(comp)),
             component_type: C::COMPONENT_TYPE,
             kind: PhantomData,
         }
@@ -202,9 +216,9 @@ impl<C: ?Sized> Fingerprint<C> {
     pub fn full_alias(&self) -> String {
         let component_type = self.component_type.to_string();
         let readable = join_parts([
-            slug(&self.identity.extension_name),
+            slug(self.identity.extension_name()),
             component_type.clone(),
-            truncate_slug(&self.identity.discriminant, MAX_DISCRIMINANT_ALIAS_LEN),
+            truncate_slug(self.identity.discriminant(), MAX_DISCRIMINANT_ALIAS_LEN),
         ]);
         format!("{readable}-{}", self.identity.hash_hex(&component_type))
     }
@@ -216,8 +230,8 @@ impl<C: ?Sized> Fingerprint<C> {
     /// must check for collisions if they use it as a key.
     pub fn short_alias(&self) -> String {
         let alias = join_parts([
-            slug(&self.identity.extension_name),
-            slug(&self.identity.discriminant),
+            slug(self.identity.extension_name()),
+            slug(self.identity.discriminant()),
         ]);
         if alias.is_empty() {
             self.component_type.to_string()
