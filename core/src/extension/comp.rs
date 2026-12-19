@@ -47,15 +47,15 @@ impl<T: ?Sized + 'static> Comp<T> {
         &self.extension
     }
 
-    pub fn component_type(&self) -> ComponentType {
+    pub fn kind(&self) -> ComponentKind {
         let t_id = TypeId::of::<T>();
         match TypeId::of::<T>() {
-            x if x == const { TypeId::of::<dyn ChatModel>() } => ComponentType::ChatModel,
-            x if x == const { TypeId::of::<dyn ChatUi>() } => ComponentType::ChatUi,
-            x if x == const { TypeId::of::<dyn EmbeddingModel>() } => ComponentType::EmbeddingModel,
-            x if x == const { TypeId::of::<dyn Chunker>() } => ComponentType::Chunker,
-            x if x == const { TypeId::of::<dyn OcrModel>() } => ComponentType::OcrModel,
-            x if x == const { TypeId::of::<dyn Tool>() } => ComponentType::Tool,
+            x if x == const { TypeId::of::<dyn ChatModel>() } => ComponentKind::ChatModel,
+            x if x == const { TypeId::of::<dyn ChatUi>() } => ComponentKind::ChatUi,
+            x if x == const { TypeId::of::<dyn EmbeddingModel>() } => ComponentKind::EmbeddingModel,
+            x if x == const { TypeId::of::<dyn Chunker>() } => ComponentKind::Chunker,
+            x if x == const { TypeId::of::<dyn OcrModel>() } => ComponentKind::OcrModel,
+            x if x == const { TypeId::of::<dyn Tool>() } => ComponentKind::Tool,
 
             // `Comp` is never constructed with anything other than extension components. If we
             // end up here, we've made a mistake somewhere in the code that constructs `Comp`s,
@@ -65,13 +65,13 @@ impl<T: ?Sized + 'static> Comp<T> {
     }
 
     pub fn metadata_id(&self) -> String {
-        let suffix = match self.component_type() {
+        let suffix = match self.kind() {
             _ => "",
         };
         format!(
             "{} {}{}",
             sanitize_filename::sanitize(self.extension.uri()),
-            self.component_type(),
+            self.kind(),
             suffix
         )
     }
@@ -114,7 +114,7 @@ impl_provide_comp! {
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ComponentType {
+pub enum ComponentKind {
     ChatModel,
     ChatUi,
     EmbeddingModel,
@@ -123,15 +123,15 @@ pub enum ComponentType {
     Tool,
 }
 
-impl Display for ComponentType {
+impl Display for ComponentKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
-            ComponentType::ChatModel => "chat-model",
-            ComponentType::ChatUi => "chat-ui",
-            ComponentType::EmbeddingModel => "embedding-model",
-            ComponentType::Chunker => "chunker",
-            ComponentType::OcrModel => "ocr-model",
-            ComponentType::Tool => "tool",
+            ComponentKind::ChatModel => "chat-model",
+            ComponentKind::ChatUi => "chat-ui",
+            ComponentKind::EmbeddingModel => "embedding-model",
+            ComponentKind::Chunker => "chunker",
+            ComponentKind::OcrModel => "ocr-model",
+            ComponentKind::Tool => "tool",
         };
         write!(f, "{}", s)
     }
@@ -212,7 +212,7 @@ mod tests {
             tracking_guard: Default::default(),
         };
 
-        assert_eq!(comp.component_type(), ComponentType::Chunker);
+        assert_eq!(comp.kind(), ComponentKind::Chunker);
         assert_eq!(comp.extension().uri(), "markhor://chunker/fixed-size");
         assert_eq!(comp.metadata_id(), "markhorchunkerfixed-size chunker");
     }
@@ -262,7 +262,7 @@ mod tests {
         let assets = Assets::new_for_resolve_call(&session);
 
         let ocr: Comp<dyn OcrModel> = Provide::first(&assets).unwrap();
-        assert_eq!(ocr.component_type(), ComponentType::OcrModel);
+        assert_eq!(ocr.kind(), ComponentKind::OcrModel);
         assert_eq!(ocr.metadata_id(), "markhortest-ocr ocr-model");
     }
 
@@ -294,11 +294,11 @@ mod tests {
 
         // Test providing single components
         let chunker: Comp<dyn Chunker> = Provide::first(&assets).unwrap();
-        assert_eq!(chunker.component_type(), ComponentType::Chunker);
+        assert_eq!(chunker.kind(), ComponentKind::Chunker);
         assert_eq!(chunker.metadata_id(), "markhorchunkerfixed-size chunker");
 
         let embedder: Comp<dyn EmbeddingModel> = Provide::first(&assets).unwrap();
-        assert_eq!(embedder.component_type(), ComponentType::EmbeddingModel);
+        assert_eq!(embedder.kind(), ComponentKind::EmbeddingModel);
         assert_eq!(
             embedder.metadata_id(),
             "markhorembeddermock embedding-model"
@@ -307,8 +307,8 @@ mod tests {
         // Test resolving multiple components of the same type
         let chunkers: Vec<Comp<dyn Chunker>> = Provide::first(&assets).unwrap();
         assert_eq!(chunkers.len(), 2);
-        assert_eq!(chunkers[0].component_type(), ComponentType::Chunker);
-        assert_eq!(chunkers[1].component_type(), ComponentType::Chunker);
+        assert_eq!(chunkers[0].kind(), ComponentKind::Chunker);
+        assert_eq!(chunkers[1].kind(), ComponentKind::Chunker);
 
         // Make sure we're getting two different chunkers
         let chunked = chunkers

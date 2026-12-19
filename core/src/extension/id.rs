@@ -6,7 +6,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use super::{Comp, ComponentType, Extension};
+use super::{Comp, ComponentKind, Extension};
 use crate::{chat::ChatModel, chunking::Chunker, embedding::EmbeddingModel};
 
 const MAX_DISCRIMINANT_ALIAS_LEN: usize = 32;
@@ -84,12 +84,12 @@ pub struct AnyComponent;
 
 /// Component kinds that `Id` can be specialised to.
 pub trait FingerprintKind: 'static {
-    const COMPONENT_TYPE: ComponentType;
+    const COMPONENT_KIND: ComponentKind;
     fn discriminant(comp: &Comp<Self>) -> String;
 }
 
 impl FingerprintKind for dyn Chunker {
-    const COMPONENT_TYPE: ComponentType = ComponentType::Chunker;
+    const COMPONENT_KIND: ComponentKind = ComponentKind::Chunker;
 
     fn discriminant(comp: &Comp<Self>) -> String {
         comp.config_id()
@@ -97,7 +97,7 @@ impl FingerprintKind for dyn Chunker {
 }
 
 impl FingerprintKind for dyn ChatModel {
-    const COMPONENT_TYPE: ComponentType = ComponentType::ChatModel;
+    const COMPONENT_KIND: ComponentKind = ComponentKind::ChatModel;
 
     fn discriminant(comp: &Comp<Self>) -> String {
         comp.model_name().to_string()
@@ -105,7 +105,7 @@ impl FingerprintKind for dyn ChatModel {
 }
 
 impl FingerprintKind for dyn EmbeddingModel {
-    const COMPONENT_TYPE: ComponentType = ComponentType::EmbeddingModel;
+    const COMPONENT_KIND: ComponentKind = ComponentKind::EmbeddingModel;
 
     fn discriminant(comp: &Comp<Self>) -> String {
         comp.model_name().to_string()
@@ -119,7 +119,7 @@ impl FingerprintKind for dyn EmbeddingModel {
 pub struct Id<C: ?Sized = AnyComponent> {
     identity: Identity,
     /// `None` for extensions.
-    component_type: Option<ComponentType>,
+    component_type: Option<ComponentKind>,
     kind: PhantomData<fn() -> C>,
 }
 
@@ -161,7 +161,7 @@ impl<C: FingerprintKind + ?Sized> From<&Comp<C>> for Id<C> {
     fn from(comp: &Comp<C>) -> Self {
         Self {
             identity: Identity::new(&**comp.extension(), &C::discriminant(comp)),
-            component_type: Some(C::COMPONENT_TYPE),
+            component_type: Some(C::COMPONENT_KIND),
             kind: PhantomData,
         }
     }
@@ -188,13 +188,13 @@ impl<C: FingerprintKind + ?Sized> TryFrom<Id> for Id<C> {
 
     fn try_from(id: Id) -> Result<Self, Self::Error> {
         match id.component_type {
-            Some(found) if found == C::COMPONENT_TYPE => Ok(Self {
+            Some(found) if found == C::COMPONENT_KIND => Ok(Self {
                 identity: id.identity,
                 component_type: id.component_type,
                 kind: PhantomData,
             }),
             found => Err(WrongIdType {
-                expected: C::COMPONENT_TYPE,
+                expected: C::COMPONENT_KIND,
                 found,
             }),
         }
@@ -213,7 +213,7 @@ impl From<&dyn Extension> for Id<dyn Extension> {
 
 impl<C: ?Sized> Id<C> {
     /// `None` for extensions.
-    pub fn component_type(&self) -> Option<ComponentType> {
+    pub fn kind(&self) -> Option<ComponentKind> {
         self.component_type
     }
 
@@ -257,9 +257,9 @@ impl<C: ?Sized> Id<C> {
 /// Error from converting an `Id` to a more specific kind.
 #[derive(Debug)]
 pub struct WrongIdType {
-    pub expected: ComponentType,
+    pub expected: ComponentKind,
     /// `None` if the id is for an extension.
-    pub found: Option<ComponentType>,
+    pub found: Option<ComponentKind>,
 }
 
 impl fmt::Display for WrongIdType {
@@ -419,7 +419,7 @@ mod tests {
         let typed = Id::<dyn EmbeddingModel>::from(&embedder);
         let id: Id = typed.into();
 
-        assert_eq!(id.component_type(), Some(ComponentType::EmbeddingModel));
+        assert_eq!(id.kind(), Some(ComponentKind::EmbeddingModel));
         assert_eq!(id.short_alias(), "mock-embedder-mock");
     }
 
@@ -435,8 +435,8 @@ mod tests {
         );
 
         let err = Id::<dyn ChatModel>::try_from(umbrella).unwrap_err();
-        assert_eq!(err.expected, ComponentType::ChatModel);
-        assert_eq!(err.found, Some(ComponentType::Chunker));
+        assert_eq!(err.expected, ComponentKind::ChatModel);
+        assert_eq!(err.found, Some(ComponentKind::Chunker));
     }
 
     #[test]
@@ -464,7 +464,7 @@ mod tests {
         let id = extension_id("markhor://test/ext");
         let alias = id.full_alias();
 
-        assert_eq!(id.component_type(), None);
+        assert_eq!(id.kind(), None);
         assert_eq!(id.short_alias(), "config-chunker");
         let hash = alias
             .strip_prefix("config-chunker-")
