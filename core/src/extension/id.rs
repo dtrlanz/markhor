@@ -12,72 +12,6 @@ use crate::{chat::ChatModel, chunking::Chunker, embedding::EmbeddingModel};
 const MAX_KEY_ALIAS_LEN: usize = 32;
 const HASH_HEX_LEN: usize = 16;
 
-/// Identity shared by all ids.
-///
-/// The extension URI, extension name, and key are stored concatenated in one
-/// boxed string, with offsets marking the boundaries. Equality and hashing use the URI
-/// and key only.
-#[derive(Debug, Clone)]
-struct Identity {
-    text: Box<str>,
-    uri_end: usize,
-    name_end: usize,
-}
-
-impl Identity {
-    fn new(extension: &dyn Extension, key: &str) -> Self {
-        let (uri, name) = (extension.uri(), extension.name());
-        Self {
-            text: [uri, name, key].concat().into(),
-            uri_end: uri.len(),
-            name_end: uri.len() + name.len(),
-        }
-    }
-
-    fn extension_uri(&self) -> &str {
-        &self.text[..self.uri_end]
-    }
-
-    fn extension_name(&self) -> &str {
-        &self.text[self.uri_end..self.name_end]
-    }
-
-    fn key(&self) -> &str {
-        &self.text[self.name_end..]
-    }
-
-    fn hash_hex(&self, kind: &str) -> String {
-        let mut hasher = Sha256::new();
-        for field in [
-            self.extension_uri().as_bytes(),
-            kind.as_bytes(),
-            self.key().as_bytes(),
-        ] {
-            hasher.update((field.len() as u64).to_le_bytes());
-            hasher.update(field);
-        }
-        hasher.finalize()[..HASH_HEX_LEN / 2]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
-}
-
-impl PartialEq for Identity {
-    fn eq(&self, other: &Self) -> bool {
-        self.extension_uri() == other.extension_uri() && self.key() == other.key()
-    }
-}
-
-impl Eq for Identity {}
-
-impl Hash for Identity {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.extension_uri().hash(state);
-        self.key().hash(state);
-    }
-}
-
 /// Placeholder type argument of the umbrella `Id`, which covers every component kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AnyComponent;
@@ -116,17 +50,75 @@ impl FingerprintKind for dyn EmbeddingModel {
 ///
 /// `T` guarantees the kind at compile time. The default `AnyComponent` is the umbrella type
 /// for heterogeneous collections of components.
+///
+/// The extension URI, extension name, and key are stored concatenated in one boxed string,
+/// with offsets marking the boundaries.
 pub struct Id<T: ?Sized = AnyComponent> {
-    identity: Identity,
+    text: Box<str>,
+    uri_end: usize,
+    name_end: usize,
     /// `None` for extensions.
     kind: Option<ComponentKind>,
     _marker: PhantomData<fn() -> T>,
 }
 
+impl<T: ?Sized> Id<T> {
+    fn new(extension: &dyn Extension, key: &str, kind: Option<ComponentKind>) -> Self {
+        let (uri, name) = (extension.uri(), extension.name());
+        Self {
+            text: [uri, name, key].concat().into(),
+            uri_end: uri.len(),
+            name_end: uri.len() + name.len(),
+            kind,
+            _marker: PhantomData,
+        }
+    }
+
+    fn retype<U: ?Sized>(self) -> Id<U> {
+        Id {
+            text: self.text,
+            uri_end: self.uri_end,
+            name_end: self.name_end,
+            kind: self.kind,
+            _marker: PhantomData,
+        }
+    }
+
+    fn extension_uri(&self) -> &str {
+        &self.text[..self.uri_end]
+    }
+
+    fn extension_name(&self) -> &str {
+        &self.text[self.uri_end..self.name_end]
+    }
+
+    fn key(&self) -> &str {
+        &self.text[self.name_end..]
+    }
+
+    fn hash_hex(&self, kind: &str) -> String {
+        let mut hasher = Sha256::new();
+        for field in [
+            self.extension_uri().as_bytes(),
+            kind.as_bytes(),
+            self.key().as_bytes(),
+        ] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+        hasher.finalize()[..HASH_HEX_LEN / 2]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
 impl<T: ?Sized> Clone for Id<T> {
     fn clone(&self) -> Self {
         Self {
-            identity: self.identity.clone(),
+            text: self.text.clone(),
+            uri_end: self.uri_end,
+            name_end: self.name_end,
             kind: self.kind,
             _marker: PhantomData,
         }
@@ -136,7 +128,9 @@ impl<T: ?Sized> Clone for Id<T> {
 impl<T: ?Sized> fmt::Debug for Id<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Id")
-            .field("identity", &self.identity)
+            .field("extension_uri", &self.extension_uri())
+            .field("extension_name", &self.extension_name())
+            .field("key", &self.key())
             .field("kind", &self.kind)
             .finish()
     }
@@ -144,7 +138,9 @@ impl<T: ?Sized> fmt::Debug for Id<T> {
 
 impl<T: ?Sized> PartialEq for Id<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.identity == other.identity && self.kind == other.kind
+        self.extension_uri() == other.extension_uri()
+            && self.key() == other.key()
+            && self.kind == other.kind
     }
 }
 
@@ -152,28 +148,21 @@ impl<T: ?Sized> Eq for Id<T> {}
 
 impl<T: ?Sized> Hash for Id<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.identity.hash(state);
+        self.extension_uri().hash(state);
+        self.key().hash(state);
         self.kind.hash(state);
     }
 }
 
 impl<T: FingerprintKind + ?Sized> From<&Comp<T>> for Id<T> {
     fn from(comp: &Comp<T>) -> Self {
-        Self {
-            identity: Identity::new(&**comp.extension(), &T::key(comp)),
-            kind: Some(T::COMPONENT_KIND),
-            _marker: PhantomData,
-        }
+        Self::new(&**comp.extension(), &T::key(comp), Some(T::COMPONENT_KIND))
     }
 }
 
 impl<T: FingerprintKind + ?Sized> From<Id<T>> for Id {
     fn from(id: Id<T>) -> Self {
-        Self {
-            identity: id.identity,
-            kind: id.kind,
-            _marker: PhantomData,
-        }
+        id.retype()
     }
 }
 
@@ -188,11 +177,7 @@ impl<T: FingerprintKind + ?Sized> TryFrom<Id> for Id<T> {
 
     fn try_from(id: Id) -> Result<Self, Self::Error> {
         match id.kind {
-            Some(found) if found == T::COMPONENT_KIND => Ok(Self {
-                identity: id.identity,
-                kind: id.kind,
-                _marker: PhantomData,
-            }),
+            Some(found) if found == T::COMPONENT_KIND => Ok(id.retype()),
             found => Err(TryFromIdError {
                 expected: T::COMPONENT_KIND,
                 found,
@@ -203,11 +188,7 @@ impl<T: FingerprintKind + ?Sized> TryFrom<Id> for Id<T> {
 
 impl From<&dyn Extension> for Id<dyn Extension> {
     fn from(extension: &dyn Extension) -> Self {
-        Self {
-            identity: Identity::new(extension, ""),
-            kind: None,
-            _marker: PhantomData,
-        }
+        Self::new(extension, "", None)
     }
 }
 
@@ -226,11 +207,11 @@ impl<T: ?Sized> Id<T> {
     pub fn hashed_alias(&self) -> String {
         let kind = self.kind.map(|t| t.to_string()).unwrap_or_default();
         let readable = join_parts([
-            slug(self.identity.extension_name()),
+            slug(self.extension_name()),
             kind.clone(),
-            truncate_slug(self.identity.key(), MAX_KEY_ALIAS_LEN),
+            truncate_slug(self.key(), MAX_KEY_ALIAS_LEN),
         ]);
-        format!("{readable}-{}", self.identity.hash_hex(&kind))
+        format!("{readable}-{}", self.hash_hex(&kind))
     }
 
     /// Readable, filesystem-safe alias without a kind tag or hash. It is lossy: distinct
@@ -240,10 +221,7 @@ impl<T: ?Sized> Id<T> {
     /// Format: `{extension name}-{key}`, or just the extension name if the
     /// key is empty.
     pub fn lossy_alias(&self) -> String {
-        let alias = join_parts([
-            slug(self.identity.extension_name()),
-            slug(self.identity.key()),
-        ]);
+        let alias = join_parts([slug(self.extension_name()), slug(self.key())]);
         if alias.is_empty() {
             self.kind
                 .map_or_else(|| "extension".to_string(), |t| t.to_string())
