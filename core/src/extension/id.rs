@@ -112,18 +112,18 @@ impl FingerprintKind for dyn EmbeddingModel {
     }
 }
 
-/// Id of a component of kind `C`, or of an extension when `C` is `dyn Extension`.
+/// Id of a component of kind `T`, or of an extension when `T` is `dyn Extension`.
 ///
-/// `C` guarantees the kind at compile time. The default `AnyComponent` is the umbrella type
+/// `T` guarantees the kind at compile time. The default `AnyComponent` is the umbrella type
 /// for heterogeneous collections of components.
-pub struct Id<C: ?Sized = AnyComponent> {
+pub struct Id<T: ?Sized = AnyComponent> {
     identity: Identity,
     /// `None` for extensions.
     kind: Option<ComponentKind>,
-    _marker: PhantomData<fn() -> C>,
+    _marker: PhantomData<fn() -> T>,
 }
 
-impl<C: ?Sized> Clone for Id<C> {
+impl<T: ?Sized> Clone for Id<T> {
     fn clone(&self) -> Self {
         Self {
             identity: self.identity.clone(),
@@ -133,7 +133,7 @@ impl<C: ?Sized> Clone for Id<C> {
     }
 }
 
-impl<C: ?Sized> fmt::Debug for Id<C> {
+impl<T: ?Sized> fmt::Debug for Id<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Id")
             .field("identity", &self.identity)
@@ -142,33 +142,33 @@ impl<C: ?Sized> fmt::Debug for Id<C> {
     }
 }
 
-impl<C: ?Sized> PartialEq for Id<C> {
+impl<T: ?Sized> PartialEq for Id<T> {
     fn eq(&self, other: &Self) -> bool {
         self.identity == other.identity && self.kind == other.kind
     }
 }
 
-impl<C: ?Sized> Eq for Id<C> {}
+impl<T: ?Sized> Eq for Id<T> {}
 
-impl<C: ?Sized> Hash for Id<C> {
+impl<T: ?Sized> Hash for Id<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.identity.hash(state);
         self.kind.hash(state);
     }
 }
 
-impl<C: FingerprintKind + ?Sized> From<&Comp<C>> for Id<C> {
-    fn from(comp: &Comp<C>) -> Self {
+impl<T: FingerprintKind + ?Sized> From<&Comp<T>> for Id<T> {
+    fn from(comp: &Comp<T>) -> Self {
         Self {
-            identity: Identity::new(&**comp.extension(), &C::discriminant(comp)),
-            kind: Some(C::COMPONENT_KIND),
+            identity: Identity::new(&**comp.extension(), &T::discriminant(comp)),
+            kind: Some(T::COMPONENT_KIND),
             _marker: PhantomData,
         }
     }
 }
 
-impl<C: FingerprintKind + ?Sized> From<Id<C>> for Id {
-    fn from(id: Id<C>) -> Self {
+impl<T: FingerprintKind + ?Sized> From<Id<T>> for Id {
+    fn from(id: Id<T>) -> Self {
         Self {
             identity: id.identity,
             kind: id.kind,
@@ -177,24 +177,24 @@ impl<C: FingerprintKind + ?Sized> From<Id<C>> for Id {
     }
 }
 
-impl<C: FingerprintKind + ?Sized> From<&Comp<C>> for Id {
-    fn from(comp: &Comp<C>) -> Self {
-        Id::<C>::from(comp).into()
+impl<T: FingerprintKind + ?Sized> From<&Comp<T>> for Id {
+    fn from(comp: &Comp<T>) -> Self {
+        Id::<T>::from(comp).into()
     }
 }
 
-impl<C: FingerprintKind + ?Sized> TryFrom<Id> for Id<C> {
+impl<T: FingerprintKind + ?Sized> TryFrom<Id> for Id<T> {
     type Error = WrongIdType;
 
     fn try_from(id: Id) -> Result<Self, Self::Error> {
         match id.kind {
-            Some(found) if found == C::COMPONENT_KIND => Ok(Self {
+            Some(found) if found == T::COMPONENT_KIND => Ok(Self {
                 identity: id.identity,
                 kind: id.kind,
                 _marker: PhantomData,
             }),
             found => Err(WrongIdType {
-                expected: C::COMPONENT_KIND,
+                expected: T::COMPONENT_KIND,
                 found,
             }),
         }
@@ -211,7 +211,7 @@ impl From<&dyn Extension> for Id<dyn Extension> {
     }
 }
 
-impl<C: ?Sized> Id<C> {
+impl<T: ?Sized> Id<T> {
     /// `None` for extensions.
     pub fn kind(&self) -> Option<ComponentKind> {
         self.kind
