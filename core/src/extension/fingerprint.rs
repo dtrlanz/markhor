@@ -1,5 +1,7 @@
 use std::{
+    fmt,
     hash::{Hash, Hasher},
+    marker::PhantomData,
     sync::Arc,
 };
 
@@ -64,52 +66,132 @@ impl Hash for Identity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ChunkerFingerprint(Identity);
+/// Placeholder type argument of the umbrella `Fingerprint`, which covers every component kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnyComponent;
 
-impl From<&Comp<dyn Chunker>> for ChunkerFingerprint {
-    fn from(comp: &Comp<dyn Chunker>) -> Self {
-        Self(Identity::new(comp.extension(), comp.config_id()))
+/// Component kinds that `Fingerprint` can be specialised to.
+pub trait FingerprintKind: 'static {
+    const COMPONENT_TYPE: ComponentType;
+    fn discriminant(comp: &Comp<Self>) -> String;
+}
+
+impl FingerprintKind for dyn Chunker {
+    const COMPONENT_TYPE: ComponentType = ComponentType::Chunker;
+
+    fn discriminant(comp: &Comp<Self>) -> String {
+        comp.config_id()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ChatModelFingerprint(Identity);
+impl FingerprintKind for dyn ChatModel {
+    const COMPONENT_TYPE: ComponentType = ComponentType::ChatModel;
 
-impl From<&Comp<dyn ChatModel>> for ChatModelFingerprint {
-    fn from(comp: &Comp<dyn ChatModel>) -> Self {
-        Self(Identity::new(
-            comp.extension(),
-            comp.model_name().to_string(),
-        ))
+    fn discriminant(comp: &Comp<Self>) -> String {
+        comp.model_name().to_string()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EmbeddingModelFingerprint(Identity);
+impl FingerprintKind for dyn EmbeddingModel {
+    const COMPONENT_TYPE: ComponentType = ComponentType::EmbeddingModel;
 
-impl From<&Comp<dyn EmbeddingModel>> for EmbeddingModelFingerprint {
-    fn from(comp: &Comp<dyn EmbeddingModel>) -> Self {
-        Self(Identity::new(
-            comp.extension(),
-            comp.model_name().to_string(),
-        ))
+    fn discriminant(comp: &Comp<Self>) -> String {
+        comp.model_name().to_string()
     }
 }
 
-/// Umbrella over all typed fingerprints.
+/// Fingerprint of a component of kind `C`.
 ///
-/// Usable as a map key. Aliases are derived only from this type.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Fingerprint {
-    Chunker(ChunkerFingerprint),
-    ChatModel(ChatModelFingerprint),
-    EmbeddingModel(EmbeddingModelFingerprint),
+/// `C` guarantees the component kind at compile time. The default `AnyComponent` is the
+/// umbrella type for heterogeneous collections.
+pub struct Fingerprint<C: ?Sized = AnyComponent> {
+    identity: Identity,
+    component_type: ComponentType,
+    kind: PhantomData<fn() -> C>,
 }
 
-impl Fingerprint {
+impl<C: ?Sized> Clone for Fingerprint<C> {
+    fn clone(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            component_type: self.component_type,
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<C: ?Sized> fmt::Debug for Fingerprint<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fingerprint")
+            .field("identity", &self.identity)
+            .field("component_type", &self.component_type)
+            .finish()
+    }
+}
+
+impl<C: ?Sized> PartialEq for Fingerprint<C> {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.component_type == other.component_type
+    }
+}
+
+impl<C: ?Sized> Eq for Fingerprint<C> {}
+
+impl<C: ?Sized> Hash for Fingerprint<C> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.identity.hash(state);
+        self.component_type.hash(state);
+    }
+}
+
+impl<C: FingerprintKind + ?Sized> From<&Comp<C>> for Fingerprint<C> {
+    fn from(comp: &Comp<C>) -> Self {
+        Self {
+            identity: Identity::new(comp.extension(), C::discriminant(comp)),
+            component_type: C::COMPONENT_TYPE,
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<C: FingerprintKind + ?Sized> From<Fingerprint<C>> for Fingerprint {
+    fn from(fingerprint: Fingerprint<C>) -> Self {
+        Self {
+            identity: fingerprint.identity,
+            component_type: fingerprint.component_type,
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<C: FingerprintKind + ?Sized> From<&Comp<C>> for Fingerprint {
+    fn from(comp: &Comp<C>) -> Self {
+        Fingerprint::<C>::from(comp).into()
+    }
+}
+
+impl<C: FingerprintKind + ?Sized> TryFrom<Fingerprint> for Fingerprint<C> {
+    type Error = WrongFingerprintType;
+
+    fn try_from(fingerprint: Fingerprint) -> Result<Self, Self::Error> {
+        if fingerprint.component_type == C::COMPONENT_TYPE {
+            Ok(Self {
+                identity: fingerprint.identity,
+                component_type: fingerprint.component_type,
+                kind: PhantomData,
+            })
+        } else {
+            Err(WrongFingerprintType {
+                expected: C::COMPONENT_TYPE,
+                found: fingerprint.component_type,
+            })
+        }
+    }
+}
+
+impl<C: ?Sized> Fingerprint<C> {
     pub fn component_type(&self) -> ComponentType {
-        self.identity_and_type().1
+        self.component_type
     }
 
     /// Readable, filesystem-safe alias that is unique in practice.
@@ -118,14 +200,13 @@ impl Fingerprint {
     /// discriminant is truncated and the hash is derived from the full URI, type, and
     /// discriminant. Empty parts are omitted.
     pub fn full_alias(&self) -> String {
-        let (identity, component_type) = self.identity_and_type();
-        let component_type = component_type.to_string();
+        let component_type = self.component_type.to_string();
         let readable = join_parts([
-            slug(&identity.extension_name),
+            slug(&self.identity.extension_name),
             component_type.clone(),
-            truncate_slug(&identity.discriminant, MAX_DISCRIMINANT_ALIAS_LEN),
+            truncate_slug(&self.identity.discriminant, MAX_DISCRIMINANT_ALIAS_LEN),
         ]);
-        format!("{readable}-{}", identity.hash_hex(&component_type))
+        format!("{readable}-{}", self.identity.hash_hex(&component_type))
     }
 
     /// Readable, filesystem-safe alias without a type tag or hash.
@@ -134,20 +215,14 @@ impl Fingerprint {
     /// discriminant is empty. Distinct fingerprints can share a short alias, so callers
     /// must check for collisions if they use it as a key.
     pub fn short_alias(&self) -> String {
-        let (identity, component_type) = self.identity_and_type();
-        let alias = join_parts([slug(&identity.extension_name), slug(&identity.discriminant)]);
+        let alias = join_parts([
+            slug(&self.identity.extension_name),
+            slug(&self.identity.discriminant),
+        ]);
         if alias.is_empty() {
-            component_type.to_string()
+            self.component_type.to_string()
         } else {
             alias
-        }
-    }
-
-    fn identity_and_type(&self) -> (&Identity, ComponentType) {
-        match self {
-            Fingerprint::Chunker(f) => (&f.0, ComponentType::Chunker),
-            Fingerprint::ChatModel(f) => (&f.0, ComponentType::ChatModel),
-            Fingerprint::EmbeddingModel(f) => (&f.0, ComponentType::EmbeddingModel),
         }
     }
 }
@@ -157,36 +232,6 @@ impl Fingerprint {
 pub struct WrongFingerprintType {
     pub expected: ComponentType,
     pub found: ComponentType,
-}
-
-macro_rules! impl_fingerprint_variant {
-    ($($fingerprint:ident => $variant:ident),* $(,)?) => {$(
-        impl From<$fingerprint> for Fingerprint {
-            fn from(fingerprint: $fingerprint) -> Self {
-                Fingerprint::$variant(fingerprint)
-            }
-        }
-
-        impl TryFrom<Fingerprint> for $fingerprint {
-            type Error = WrongFingerprintType;
-
-            fn try_from(fingerprint: Fingerprint) -> Result<Self, Self::Error> {
-                match fingerprint {
-                    Fingerprint::$variant(inner) => Ok(inner),
-                    other => Err(WrongFingerprintType {
-                        expected: ComponentType::$variant,
-                        found: other.component_type(),
-                    }),
-                }
-            }
-        }
-    )*};
-}
-
-impl_fingerprint_variant! {
-    ChunkerFingerprint => Chunker,
-    ChatModelFingerprint => ChatModel,
-    EmbeddingModelFingerprint => EmbeddingModel,
 }
 
 /// Lowercase ASCII alphanumerics; every other run of characters becomes a single `-`.
@@ -278,16 +323,15 @@ mod tests {
         .unwrap()
     }
 
+    fn chunker_fingerprint(uri: &'static str, config: &str) -> Fingerprint {
+        let typed = Fingerprint::<dyn Chunker>::from(&config_chunker(uri, config));
+        typed.into()
+    }
+
     #[test]
     fn configs_of_one_extension_get_different_aliases() {
-        let a = Fingerprint::from(ChunkerFingerprint::from(&config_chunker(
-            "markhor://test/chunker",
-            "5",
-        )));
-        let b = Fingerprint::from(ChunkerFingerprint::from(&config_chunker(
-            "markhor://test/chunker",
-            "10",
-        )));
+        let a = chunker_fingerprint("markhor://test/chunker", "5");
+        let b = chunker_fingerprint("markhor://test/chunker", "10");
 
         assert_ne!(a, b);
         assert_ne!(a.full_alias(), b.full_alias());
@@ -296,14 +340,8 @@ mod tests {
 
     #[test]
     fn same_name_different_uri_shares_short_alias_but_not_full() {
-        let a = Fingerprint::from(ChunkerFingerprint::from(&config_chunker(
-            "markhor://test/a",
-            "5",
-        )));
-        let b = Fingerprint::from(ChunkerFingerprint::from(&config_chunker(
-            "markhor://test/b",
-            "5",
-        )));
+        let a = chunker_fingerprint("markhor://test/a", "5");
+        let b = chunker_fingerprint("markhor://test/b", "5");
 
         assert_eq!(a.short_alias(), b.short_alias());
         assert_ne!(a.full_alias(), b.full_alias());
@@ -311,14 +349,8 @@ mod tests {
 
     #[test]
     fn short_alias_is_name_and_discriminant() {
-        let with_config = Fingerprint::from(ChunkerFingerprint::from(&config_chunker(
-            "markhor://test/chunker",
-            "10",
-        )));
-        let without_config = Fingerprint::from(ChunkerFingerprint::from(&config_chunker(
-            "markhor://test/chunker",
-            "",
-        )));
+        let with_config = chunker_fingerprint("markhor://test/chunker", "10");
+        let without_config = chunker_fingerprint("markhor://test/chunker", "");
 
         assert_eq!(with_config.short_alias(), "config-chunker-10");
         assert_eq!(without_config.short_alias(), "config-chunker");
@@ -327,10 +359,7 @@ mod tests {
     #[test]
     fn full_alias_is_filesystem_safe_and_bounded() {
         let config = format!("Some/Odd Config: v1.2 {}", "x".repeat(300));
-        let fingerprint = Fingerprint::from(ChunkerFingerprint::from(&config_chunker(
-            "markhor://test/chunker",
-            &config,
-        )));
+        let fingerprint = chunker_fingerprint("markhor://test/chunker", &config);
         let alias = fingerprint.full_alias();
 
         assert!(
@@ -348,7 +377,8 @@ mod tests {
         let embedder: Comp<dyn EmbeddingModel> = TryIntoComp(MockEmbedderExtension::new(vec!["a"]))
             .try_into()
             .unwrap();
-        let fingerprint = Fingerprint::from(EmbeddingModelFingerprint::from(&embedder));
+        let typed = Fingerprint::<dyn EmbeddingModel>::from(&embedder);
+        let fingerprint: Fingerprint = typed.into();
 
         assert_eq!(fingerprint.component_type(), ComponentType::EmbeddingModel);
         assert_eq!(fingerprint.short_alias(), "mock-embedder-mock");
@@ -357,16 +387,28 @@ mod tests {
     #[test]
     fn downcast_round_trips_and_rejects_wrong_type() {
         let chunker = config_chunker("markhor://test/chunker", "5");
-        let typed = ChunkerFingerprint::from(&chunker);
-        let umbrella = Fingerprint::from(typed.clone());
+        let typed = Fingerprint::<dyn Chunker>::from(&chunker);
+        let umbrella: Fingerprint = typed.clone().into();
 
         assert_eq!(
-            ChunkerFingerprint::try_from(umbrella.clone()).unwrap(),
+            Fingerprint::<dyn Chunker>::try_from(umbrella.clone()).unwrap(),
             typed
         );
 
-        let err = ChatModelFingerprint::try_from(umbrella).unwrap_err();
+        let err = Fingerprint::<dyn ChatModel>::try_from(umbrella).unwrap_err();
         assert_eq!(err.expected, ComponentType::ChatModel);
         assert_eq!(err.found, ComponentType::Chunker);
+    }
+
+    #[test]
+    fn different_kinds_with_same_uri_and_discriminant_are_distinct() {
+        let chunker = chunker_fingerprint("markhor://embedder/mock", "mock");
+        let embedder_comp: Comp<dyn EmbeddingModel> =
+            TryIntoComp(MockEmbedderExtension::new(vec!["a"]))
+                .try_into()
+                .unwrap();
+        let embedder = Fingerprint::from(&embedder_comp);
+
+        assert_ne!(chunker, embedder);
     }
 }
