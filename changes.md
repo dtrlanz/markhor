@@ -1,11 +1,16 @@
 # Document chunk cache and text views (`document-chunking`)
 
-Changes since `1689b8d`, as of `c695192`. The branch is experimental. The new cache module and text views are not yet wired into the existing chunking path, which still uses `Document::chunker_cache`.
+Changes since `1689b8d`, as of `4b92c1b`. The branch is experimental. The new cache module and text views are not yet wired into the existing chunking path, which still uses `Document::chunker_cache`.
 
 ## Added
 
-- **`Chunker::config_id()`** (required method). Returns a string that uniquely identifies a chunker's configuration. Implemented by the test chunker and the plaintext chunking extension. Breaking for any out-of-tree `Chunker` implementation.
-- **`CompFingerprint`** (exported from `extension`), built from `&Comp<dyn Chunker>`. It combines the extension URI, component type and `config_id()`. `ComponentType` is also exported now.
+- **`Chunker::config_key()`** (required method). Returns a string that uniquely identifies a chunker's configuration. Implemented by the test chunker and the plaintext chunking extension. Breaking for any out-of-tree `Chunker` implementation.
+- **`extension::Id`**, a stable identifier for a component or extension, generic over its kind: `Id<dyn Chunker>`, `Id<dyn ChatModel>`, `Id<dyn EmbeddingModel>`, and `Id<dyn Extension>`. The default `Id` is the umbrella for components.
+  - `hashed_alias()` is filesystem-safe and includes a hash, so distinct ids are very unlikely to share one.
+  - `lossy_alias()` is readable and may collide, so callers must check before using it as a key.
+  - `kind()` returns `Option<ComponentKind>`, `None` for extensions.
+  - Conversions: `From<&Comp<T>>`, upcast `From<Id<T>> for Id`, and checked downcast `TryFrom<Id> for Id<T>`, which returns `TryFromIdError`.
+  - The `FingerprintKind` trait (exported) supplies each component kind's `COMPONENT_KIND` and `key()`.
 - **`library::document::cache` module.**
   - `Cache` holds a per-chunker `ChunkCache` map for one document and stores it under `attachments/<document file name>/`. It exposes `chunks()`, `save()` and `save_and_free()`.
   - Loading and saving are stubs (`todo!`). The cache directory is hard-wired, and the configurable-directory branch is `unimplemented!`.
@@ -25,6 +30,8 @@ Changes since `1689b8d`, as of `c695192`. The branch is experimental. The new ca
 - `Part` no longer derefs to `String`. Use `content()`. `TextData::parts_mut()` invalidates the text hash.
 - `Document` field `cache` (the extension cache) is renamed to `doc_cache`. A new `cache: Cache` field holds the chunk cache.
 - `library` re-exports `PartData` and `TextData`.
+- `ComponentType` is renamed `ComponentKind`, and `Comp::component_type()` is now `Comp::kind()`.
+- Chunk cache file names use `hashed_alias()`: `.chunks_<hashed alias>.yaml`.
 
 ## Removed (superseded during the branch)
 
@@ -37,6 +44,7 @@ Changes since `1689b8d`, as of `c695192`. The branch is experimental. The new ca
 - `TextData::part_data()` exists only for that existing path and can go once it has moved.
 - `Cache::chunks()` (disk load) and `Cache::save()` are `todo!`.
 - The chunked views are used only by tests, so they produce dead-code warnings until they're wired in.
+- Naming is not final: the `FingerprintKind` trait name and the per-kind uniqueness rules in the trait docs are still open.
 
 ## Commits
 
@@ -51,3 +59,6 @@ Changes since `1689b8d`, as of `c695192`. The branch is experimental. The new ca
 | `f3ad856`, `3f79eba` | Fix error propagation in `rechunk_part`; rename `validate` to `make_valid` |
 | `79a4f72`, `94cde04`, `38852ff` | Experiment with `Chunked`/`ChunkedMut`; contiguous `ChunkCache`; slice-based views (superseded) |
 | `c695192` | Move chunked views onto `Text` and `Part`; `TextData`/`PartData` storage; remove `chunked` module |
+| `ff2772e`, `219ab03`, `6f9bb08`, `2df7de3` | Add string aliases to extension fingerprints; replace fingerprint downcast types with generics; reduce `Identity` size; add fingerprints for extensions |
+| `b800e18` | Rename `Fingerprint` to `Id` |
+| `0c578c9`, `d3d7b73`, `4d3c658`, `2030784`, `02ff868`, `b87f5ab`, `4b92c1b` | Rename `ComponentType` to `ComponentKind`; tidy local names; rename type parameter to `T`; rename `config_id`/discriminant to `config_key`/`key`; rename aliases to `hashed_alias`/`lossy_alias`; rename error to `TryFromIdError`; fold `Identity` into `Id` |
