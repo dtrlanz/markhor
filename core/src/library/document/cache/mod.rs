@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::{
-    extension::Id,
+    chunking::Chunker,
+    extension,
     library::{ATTACHMENTS_DIR, Collection},
 };
 pub(crate) use chunks::{ChunkCache, ChunkData};
@@ -17,7 +18,7 @@ mod chunks;
 #[derive(Debug, Clone)]
 pub(super) struct Cache {
     cache_dir: PathBuf,
-    chunks: HashMap<Id, ChunkCache>,
+    chunks: HashMap<extension::Id<dyn Chunker>, ChunkCache>,
 }
 
 impl Cache {
@@ -42,7 +43,7 @@ impl Cache {
         }
     }
 
-    pub async fn chunks(&mut self, chunker_id: Id) -> &mut ChunkCache {
+    pub async fn chunks(&mut self, chunker_id: extension::Id<dyn Chunker>) -> &mut ChunkCache {
         let cache_file_path = self.chunk_cache_path(&chunker_id);
         match self.chunks.entry(chunker_id) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -55,7 +56,7 @@ impl Cache {
         }
     }
 
-    fn chunk_cache_path(&self, chunker_id: &Id) -> PathBuf {
+    fn chunk_cache_path(&self, chunker_id: &extension::Id<dyn Chunker>) -> PathBuf {
         self.cache_dir
             .join(format!(".chunks_{}.yaml", chunker_id.hashed_alias()))
     }
