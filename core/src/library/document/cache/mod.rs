@@ -3,9 +3,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
-use tracing::debug;
-
 use crate::{
     chunking::Chunker,
     extension,
@@ -15,10 +12,14 @@ pub(crate) use chunks::{ChunkCache, ChunkData};
 
 mod chunks;
 
+fn chunk_cache_path(cache_dir: &Path, chunker_alias: &str) -> PathBuf {
+    cache_dir.join(format!(".{}.json", chunker_alias))
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Cache {
     cache_dir: PathBuf,
-    chunks: HashMap<extension::Id<dyn Chunker>, ChunkCache>,
+    chunks: HashMap<extension::Id<dyn Chunker>, (PathBuf, ChunkCache)>,
 }
 
 impl Cache {
@@ -44,26 +45,22 @@ impl Cache {
     }
 
     pub async fn chunks(&mut self, chunker_id: extension::Id<dyn Chunker>) -> &mut ChunkCache {
-        let cache_file_path = self.chunk_cache_path(&chunker_id);
+        let cache_dir = &*self.cache_dir;
+
         match self.chunks.entry(chunker_id) {
-            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Occupied(entry) => &mut entry.into_mut().1,
             Entry::Vacant(entry) => {
+                let chunker_id = entry.key();
                 todo!(
-                    "Load chunk cache from disk for chunker_id: {:?}",
-                    entry.key()
+                    "Look for cache file & load or create new for chunker_id: {:?}",
+                    chunker_id
                 );
             }
         }
     }
 
-    fn chunk_cache_path(&self, chunker_id: &extension::Id<dyn Chunker>) -> PathBuf {
-        self.cache_dir
-            .join(format!(".chunks_{}.yaml", chunker_id.hashed_alias()))
-    }
-
     pub async fn save(&self) -> Result<(), std::io::Error> {
-        for (chunker_id, chunk_cache) in &self.chunks {
-            let cache_file_path = self.chunk_cache_path(&chunker_id);
+        for (chunker_id, (path, chunk_cache)) in &self.chunks {
             todo!();
         }
         Ok(())

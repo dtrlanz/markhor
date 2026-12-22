@@ -12,6 +12,8 @@ use crate::{
 
 #[derive(Debug, Clone, Default)]
 pub struct ChunkCache {
+    /// The chunker that produced this cache (hashed alias).
+    chunker: String,
     /// Hash of the text this cache was last validated against; `None` if never validated.
     hash: Option<HashValue>,
     /// Chunks of all text parts, stored contiguously in text-part order.
