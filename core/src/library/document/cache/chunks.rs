@@ -10,10 +10,10 @@ use crate::{
     library::{HashValue, TextData},
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChunkCache {
     /// The chunker that produced this cache (hashed alias).
-    chunker: String,
+    pub(super) chunker: String,
     /// Hash of the text this cache was last validated against; `None` if never validated.
     hash: Option<HashValue>,
     /// Chunks of all text parts, stored contiguously in text-part order.
@@ -23,6 +23,13 @@ pub struct ChunkCache {
 }
 
 impl ChunkCache {
+    pub(super) fn new(chunker: String) -> Self {
+        Self {
+            chunker,
+            ..Self::default()
+        }
+    }
+
     pub fn is_valid(&self, text: &TextData) -> bool {
         self.hash == Some(text.hash())
     }
