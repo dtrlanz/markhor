@@ -24,7 +24,6 @@ pub use document::{
     NewSource,
     Part,
     Text,
-    chunks::{Chunk, ChunkMut},
 };
 pub use folder::{Folder, ReadEntry};
 pub use retriever::Retriever;

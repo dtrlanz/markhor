@@ -1,12 +1,12 @@
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::OnceLock};
+use std::sync::OnceLock;
 
-use tracing::{debug, info, instrument, trace, warn};
+use tracing::warn;
 
 use crate::{
     chunking::{Chunker, ChunkerError},
     extension::Comp,
-    library::{HashValue, document::chunks::ChunkCache},
+    library::HashValue,
     markdown::{ToMarkdown, WITH_MILESTONES, WITHOUT_XML},
 };
 
@@ -178,44 +178,6 @@ impl PartData {
 
     pub fn content_mut(&mut self) -> &mut String {
         &mut self.content
-    }
-
-    #[instrument(skip(self, chunker, cached_chunks))]
-    pub(crate) fn validate_cached_chunks(
-        &self,
-        chunker: &Comp<dyn Chunker>,
-        cached_chunks: &mut Vec<ChunkCache>,
-    ) -> Result<(), ChunkerError> {
-        let chunks = chunker.chunk(&self.content)?;
-        debug!(
-            "Generated {} chunks for text part '{}'",
-            chunks.len(),
-            self.id
-        );
-        cached_chunks.truncate(chunks.len());
-        for (idx, text_range) in chunks.into_iter().enumerate() {
-            let chunk_text = &self.content[text_range.clone()];
-            let hash = HashValue::from(chunk_text);
-            if idx < cached_chunks.len() {
-                // Chunk has been cached before; check equality
-                if cached_chunks[idx].text_range != text_range || cached_chunks[idx].hash != hash {
-                    // Cache is outdated, update & drop invalid embeddings
-                    cached_chunks[idx] = ChunkCache {
-                        text_range,
-                        hash,
-                        embeddings: HashMap::new(),
-                    };
-                }
-            } else {
-                // New chunk, add to cache
-                cached_chunks.push(ChunkCache {
-                    text_range,
-                    hash,
-                    embeddings: HashMap::new(),
-                });
-            }
-        }
-        Ok(())
     }
 }
 
