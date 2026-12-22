@@ -127,7 +127,7 @@ impl Retriever {
         let embedder = &utils.1;
 
         let id = DocVersionId::from_document(&doc).await?;
-        let metadata_id = embedder.metadata_id();
+        let embedder_id = Id::<dyn EmbeddingModel>::from(embedder);
         let chunker_id = Id::<dyn Chunker>::from(chunker);
         let vectors = {
             let mut text = doc.chunked_text(chunker).await?;
@@ -137,16 +137,22 @@ impl Retriever {
                 let part_id = part.id();
                 for (chunk_idx, chunk) in part.chunks_mut().iter_mut().enumerate() {
                     let idx = ChunkIdx::new(chunker_id.clone(), part_id, chunk_idx);
-                    if let Some(emb) = chunk.embeddings.get(&metadata_id) {
-                        trace!("Found embedding for chunk {:?} in doc {}, reusing", idx, doc_path);
+                    if let Some(emb) = chunk.embedding(&embedder_id) {
+                        trace!(
+                            "Found embedding for chunk {:?} in doc {}, reusing",
+                            idx, doc_path
+                        );
                         vectors.push((idx, chunk.hash, emb.clone()));
                         continue;
                     }
-                    trace!("Generating embedding for chunk {:?} in doc {}", idx, doc_path);
+                    trace!(
+                        "Generating embedding for chunk {:?} in doc {}",
+                        idx, doc_path
+                    );
                     let chunk_text = &content[chunk.range.clone()];
                     let mut embs = embedder.embed(&[chunk_text]).await?;
                     let emb = embs.pop().unwrap();
-                    chunk.embeddings.insert(metadata_id.clone(), emb.clone());
+                    chunk.set_embedding(&embedder_id, emb.clone());
                     vectors.push((idx, chunk.hash.clone(), emb));
                 }
             }
@@ -291,15 +297,14 @@ mod tests {
             TryIntoComp(MockEmbedderExtension::new(vec!["the", "cat"]))
                 .try_into()
                 .unwrap();
+        let embedder_id = Id::<dyn EmbeddingModel>::from(&embedder);
         let stored = Embedding::from(vec![42.0]);
 
         let mut doc = collection.document(&dir.join("doc.txt")).await.unwrap();
         {
             let mut text = doc.chunked_text(&chunker).await.unwrap();
             let mut part = text.parts_mut().next().unwrap();
-            part.chunks_mut()[0]
-                .embeddings
-                .insert(embedder.metadata_id(), stored.clone());
+            part.chunks_mut()[0].set_embedding(&embedder_id, stored.clone());
         }
 
         let utils = Arc::new((chunker, embedder));

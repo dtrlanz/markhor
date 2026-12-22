@@ -1321,13 +1321,12 @@ extensions:
                 .collect();
             assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
 
+            let embedder_id = crate::embedding::test_utils::test_embedder_id();
             let mut n = 0;
             for mut part in text.parts_mut() {
                 for chunk in part.chunks_mut() {
-                    assert!(chunk.embeddings.get("embedder").is_none());
-                    chunk
-                        .embeddings
-                        .insert("embedder".into(), Embedding::from(vec![n as f32]));
+                    assert!(chunk.embedding(&embedder_id).is_none());
+                    chunk.set_embedding(&embedder_id, Embedding::from(vec![n as f32]));
                     n += 1;
                 }
             }
@@ -1339,12 +1338,13 @@ extensions:
             .await
             .unwrap();
         let mut text = reopened.chunked_text(&chunker).await.unwrap();
+        let embedder_id = crate::embedding::test_utils::test_embedder_id();
         let embeddings: Vec<_> = text
             .parts_mut()
             .flat_map(|mut part| {
                 part.chunks_mut()
                     .iter()
-                    .map(|chunk| chunk.embeddings.get("embedder").cloned())
+                    .map(|chunk| chunk.embedding(&embedder_id).cloned())
                     .collect::<Vec<_>>()
             })
             .collect();

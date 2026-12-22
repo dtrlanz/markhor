@@ -155,6 +155,14 @@ pub(crate) mod test_utils {
         }
     }
 
+    pub fn test_embedder_id() -> crate::extension::Id<dyn EmbeddingModel> {
+        let comp: crate::extension::Comp<dyn EmbeddingModel> =
+            crate::extension::TryIntoComp(MockEmbedderExtension::new(vec!["a"]))
+                .try_into()
+                .unwrap();
+        crate::extension::Id::from(&comp)
+    }
+
     impl crate::extension::Extension for MockEmbedderExtension {
         fn uri(&self) -> &str {
             "markhor://embedder/mock"

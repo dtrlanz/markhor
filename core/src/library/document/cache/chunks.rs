@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::{
     chunking::{Chunker, ChunkerError},
-    embedding::Embedding,
+    embedding::{Embedding, EmbeddingModel},
     extension::{Comp, Id},
     library::{HashValue, Text},
 };
@@ -119,7 +119,8 @@ impl ChunkCache {
 pub(crate) struct ChunkData {
     pub(crate) range: Range<usize>,
     pub(crate) hash: HashValue,
-    pub(crate) embeddings: HashMap<String, Embedding>,
+    /// Embeddings keyed by the hashed alias of the embedding model.
+    embeddings: HashMap<String, Embedding>,
 }
 
 impl ChunkData {
@@ -130,6 +131,19 @@ impl ChunkData {
             embeddings: HashMap::new(),
         }
     }
+
+    pub(crate) fn embedding(&self, embedder_id: &Id<dyn EmbeddingModel>) -> Option<&Embedding> {
+        self.embeddings.get(&embedder_id.hashed_alias())
+    }
+
+    pub(crate) fn set_embedding(
+        &mut self,
+        embedder_id: &Id<dyn EmbeddingModel>,
+        embedding: Embedding,
+    ) {
+        self.embeddings
+            .insert(embedder_id.hashed_alias(), embedding);
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +151,7 @@ mod tests {
     use super::*;
     use crate::{
         chunking::test_chunker::FixedSizeChunkerExtension,
+        embedding::test_utils::test_embedder_id,
         extension::TryIntoComp,
         library::document::text::{PartData, TextData},
     };
@@ -166,13 +181,13 @@ mod tests {
 
     fn tag(cache: &mut ChunkCache, part_id: &str, idx: usize) {
         let range = cache.parts[part_id].clone();
-        cache.chunks[range.start + idx]
-            .embeddings
-            .insert("m".into(), Embedding(vec![1.0]));
+        cache.chunks[range.start + idx].set_embedding(&test_embedder_id(), Embedding(vec![1.0]));
     }
 
     fn is_tagged(cache: &ChunkCache, part_id: &str, idx: usize) -> bool {
-        cache.part(part_id)[idx].embeddings.contains_key("m")
+        cache.part(part_id)[idx]
+            .embedding(&test_embedder_id())
+            .is_some()
     }
 
     fn contents(text: &Text, cache: &ChunkCache, part_id: &str) -> Vec<String> {

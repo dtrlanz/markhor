@@ -523,13 +523,12 @@ mod tests {
     fn mutating_one_part_does_not_touch_its_neighbours() {
         let text = sample_text();
         let mut cache = empty_cache();
+        let embedder_id = crate::embedding::test_utils::test_embedder_id();
         {
             let mut view = text.view().with_chunks(&mut cache, &chunker()).unwrap();
             for mut part in view.parts_mut() {
                 if part.id() == "b" {
-                    part.chunks_mut()[0]
-                        .embeddings
-                        .insert("m".into(), Embedding(vec![1.0]));
+                    part.chunks_mut()[0].set_embedding(&embedder_id, Embedding(vec![1.0]));
                 }
             }
         }
@@ -538,9 +537,9 @@ mod tests {
             cache
                 .part("a")
                 .iter()
-                .all(|c| !c.embeddings.contains_key("m"))
+                .all(|c| c.embedding(&embedder_id).is_none())
         );
-        assert!(cache.part("b")[0].embeddings.contains_key("m"));
+        assert!(cache.part("b")[0].embedding(&embedder_id).is_some());
     }
 
     #[test]
