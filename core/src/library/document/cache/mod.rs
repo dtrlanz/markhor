@@ -61,8 +61,8 @@ impl Cache {
         match self.chunks.entry(chunker_id) {
             Entry::Occupied(entry) => Ok(&mut entry.into_mut().1),
             Entry::Vacant(entry) => {
-                let hashed = entry.key().hashed_alias();
-                let hashed_path = chunk_cache_path(&self.cache_dir, &hashed);
+                let chunker_id = entry.key();
+                let hashed_path = chunk_cache_path(&self.cache_dir, &chunker_id.hashed_alias());
                 let candidates = if lossy_taken {
                     vec![hashed_path]
                 } else {
@@ -73,20 +73,24 @@ impl Cache {
                         Ok(bytes) => {
                             let cache: ChunkCache = serde_json::from_slice(&bytes)
                                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                            if cache.chunker == hashed {
+                            if cache.is_for(chunker_id) {
                                 return Ok(&mut entry.insert((path, cache)).1);
                             }
                             // File belongs to another chunker; try the next candidate.
                         }
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            return Ok(&mut entry.insert((path, ChunkCache::new(hashed))).1);
+                            let cache = ChunkCache::new(chunker_id);
+                            return Ok(&mut entry.insert((path, cache)).1);
                         }
                         Err(e) => return Err(e),
                     }
                 }
                 Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("no usable chunk cache file for chunker '{hashed}'"),
+                    format!(
+                        "no usable chunk cache file for chunker '{}'",
+                        entry.key().hashed_alias()
+                    ),
                 ))
             }
         }
@@ -173,7 +177,7 @@ mod tests {
         cache.save().await.unwrap();
 
         let saved = read_chunk_cache(&json_path(dir.path(), &id.lossy_alias()));
-        assert_eq!(saved.chunker, id.hashed_alias());
+        assert!(saved.is_for(&id));
     }
 
     #[tokio::test]
@@ -202,7 +206,8 @@ mod tests {
     async fn foreign_file_at_lossy_name_is_left_alone_and_hashed_name_used() {
         let dir = tempdir().unwrap();
         let id = chunker_id(FixedSizeChunkerExtension::new(5));
-        let foreign = ChunkCache::new("someone-else".into());
+        let other = chunker_id(OtherUriChunkerExtension);
+        let foreign = ChunkCache::new(&other);
         std::fs::write(
             json_path(dir.path(), &id.lossy_alias()),
             serde_json::to_vec(&foreign).unwrap(),
@@ -214,9 +219,9 @@ mod tests {
         cache.save().await.unwrap();
 
         let still_foreign = read_chunk_cache(&json_path(dir.path(), &id.lossy_alias()));
-        assert_eq!(still_foreign.chunker, "someone-else");
+        assert!(still_foreign.is_for(&other));
         let ours = read_chunk_cache(&json_path(dir.path(), &id.hashed_alias()));
-        assert_eq!(ours.chunker, id.hashed_alias());
+        assert!(ours.is_for(&id));
     }
 
     #[tokio::test]

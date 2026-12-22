@@ -343,13 +343,17 @@ mod tests {
     use super::*;
     use crate::{
         chunking::test_chunker::FixedSizeChunkerExtension, embedding::Embedding,
-        extension::TryIntoComp,
+        extension::{Id, TryIntoComp},
     };
 
     fn chunker() -> Comp<dyn Chunker> {
         TryIntoComp(FixedSizeChunkerExtension::new(5))
             .try_into()
             .unwrap()
+    }
+
+    fn empty_cache() -> cache::ChunkCache {
+        cache::ChunkCache::new(&Id::from(&chunker()))
     }
 
     fn sample_text() -> TextData {
@@ -365,7 +369,7 @@ mod tests {
     #[test]
     fn part_view_yields_only_that_parts_chunks() {
         let text = sample_text();
-        let mut cache = cache::ChunkCache::default();
+        let mut cache = empty_cache();
         let view = text.view().with_chunks(&mut cache, &chunker()).unwrap();
 
         assert_eq!(contents(view.chunks()), vec!["hello", " worl", "d", "xyz"]);
@@ -380,7 +384,7 @@ mod tests {
     #[test]
     fn parts_mut_yields_each_part_with_its_own_chunks_in_text_order() {
         let text = sample_text();
-        let mut cache = cache::ChunkCache::default();
+        let mut cache = empty_cache();
         let mut view = text.view().with_chunks(&mut cache, &chunker()).unwrap();
 
         let seen: Vec<(String, Vec<String>)> = view
@@ -403,7 +407,7 @@ mod tests {
     #[test]
     fn mutating_one_part_does_not_touch_its_neighbours() {
         let text = sample_text();
-        let mut cache = cache::ChunkCache::default();
+        let mut cache = empty_cache();
         {
             let mut view = text.view().with_chunks(&mut cache, &chunker()).unwrap();
             for mut part in view.parts_mut() {

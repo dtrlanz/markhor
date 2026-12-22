@@ -6,14 +6,14 @@ use tracing::debug;
 use crate::{
     chunking::{Chunker, ChunkerError},
     embedding::Embedding,
-    extension::Comp,
+    extension::{Comp, Id},
     library::{HashValue, TextData},
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChunkCache {
-    /// The chunker that produced this cache (hashed alias).
-    pub(super) chunker: String,
+    /// Hashed alias of the chunker that produced this cache.
+    chunker: String,
     /// Hash of the text this cache was last validated against; `None` if never validated.
     hash: Option<HashValue>,
     /// Chunks of all text parts, stored contiguously in text-part order.
@@ -23,11 +23,17 @@ pub struct ChunkCache {
 }
 
 impl ChunkCache {
-    pub(super) fn new(chunker: String) -> Self {
+    pub(in crate::library::document) fn new(chunker_id: &Id<dyn Chunker>) -> Self {
         Self {
-            chunker,
-            ..Self::default()
+            chunker: chunker_id.hashed_alias(),
+            hash: None,
+            chunks: Vec::new(),
+            parts: HashMap::new(),
         }
+    }
+
+    pub(super) fn is_for(&self, chunker_id: &Id<dyn Chunker>) -> bool {
+        self.chunker == chunker_id.hashed_alias()
     }
 
     pub fn is_valid(&self, text: &TextData) -> bool {
@@ -140,6 +146,10 @@ mod tests {
             .unwrap()
     }
 
+    fn empty_cache() -> ChunkCache {
+        ChunkCache::new(&Id::from(&chunker()))
+    }
+
     fn text(parts: &[(&str, &str)]) -> TextData {
         parts
             .iter()
@@ -148,7 +158,7 @@ mod tests {
     }
 
     fn cache_for(text: &TextData) -> ChunkCache {
-        let mut cache = ChunkCache::default();
+        let mut cache = empty_cache();
         cache.make_valid(text, &chunker()).unwrap();
         cache
     }
