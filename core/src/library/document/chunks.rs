@@ -124,8 +124,6 @@ pub struct ChunkIdx {
     pub(crate) chunk_idx: usize,
 }
 
-// Used in unit tests to create chunk indices without needing a chunker or document
-#[cfg(test)]
 impl ChunkIdx {
     pub(crate) fn new(
         chunker_id: Id<dyn Chunker>,

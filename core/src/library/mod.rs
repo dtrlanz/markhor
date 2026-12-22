@@ -16,6 +16,7 @@ use thiserror::Error;
 pub use collection::Collection;
 pub(crate) use document::chunks::ChunkIdx;
 pub use document::{
+    ChunkDocumentError,
     Document,
     DocumentMetadata,
     // TextLocation,

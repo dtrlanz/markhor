@@ -10,10 +10,12 @@ use tracing::{debug, instrument, trace};
 use uuid::Uuid;
 
 use crate::{
-    chunking::{Chunker, ChunkerError},
+    chunking::Chunker,
     embedding::{Embedding, EmbeddingError, EmbeddingModel},
     extension::{Comp, Id},
-    library::{AccessLibraryError, ChunkIdx, Collection, Document, HashValue, Scope},
+    library::{
+        AccessLibraryError, ChunkDocumentError, ChunkIdx, Collection, Document, HashValue, Scope,
+    },
     vector_store::{DocVersionId, VectorView},
 };
 
@@ -125,30 +127,31 @@ impl Retriever {
         let embedder = &utils.1;
 
         let id = DocVersionId::from_document(&doc).await?;
-        let chunks = doc.chunks_mut(chunker).await?;
-        let mut vectors = Vec::new();
-        for mut chunk in chunks {
-            if let Some(emb) = chunk.embedding(&embedder.metadata_id()) {
-                trace!(
-                    "Found embedding for chunk {:?} in doc {}, reusing",
-                    chunk.chunk_idx(),
-                    doc_path
-                );
-                vectors.push((chunk.chunk_idx().clone(), *chunk.hash(), emb.clone()));
-                continue;
+        let metadata_id = embedder.metadata_id();
+        let chunker_id = Id::<dyn Chunker>::from(chunker);
+        let vectors = {
+            let mut text = doc.chunked_text(chunker).await?;
+            let mut vectors = Vec::new();
+            for mut part in text.parts_mut() {
+                let content = part.content();
+                let part_id = part.id();
+                for (chunk_idx, chunk) in part.chunks_mut().iter_mut().enumerate() {
+                    let idx = ChunkIdx::new(chunker_id.clone(), part_id, chunk_idx);
+                    if let Some(emb) = chunk.embeddings.get(&metadata_id) {
+                        trace!("Found embedding for chunk {:?} in doc {}, reusing", idx, doc_path);
+                        vectors.push((idx, chunk.hash, emb.clone()));
+                        continue;
+                    }
+                    trace!("Generating embedding for chunk {:?} in doc {}", idx, doc_path);
+                    let chunk_text = &content[chunk.range.clone()];
+                    let mut embs = embedder.embed(&[chunk_text]).await?;
+                    let emb = embs.pop().unwrap();
+                    chunk.embeddings.insert(metadata_id.clone(), emb.clone());
+                    vectors.push((idx, chunk.hash.clone(), emb));
+                }
             }
-            trace!(
-                "Generating embedding for chunk {:?} in doc {}",
-                chunk.chunk_idx(),
-                doc_path
-            );
-            let mut embs = embedder.embed(&[chunk.text()]).await?;
-            let emb = embs.pop().unwrap();
-            chunk
-                .embedding_entry(embedder.metadata_id())
-                .insert_entry(emb.clone());
-            vectors.push((chunk.chunk_idx().clone(), *chunk.hash(), emb));
-        }
+            vectors
+        };
         sender.send((id, vectors)).await.unwrap();
         // Save document with new embeddings so they can be loaded from disk later
         doc.save().await?;
@@ -196,8 +199,8 @@ pub enum InitRetrieverError {
     Library(#[from] AccessLibraryError),
 
     /// An error occurred while chunking a document to prepare it for embedding.
-    #[error("Retriever initialization failed due chunker error: {0}")]
-    Chunker(#[from] ChunkerError),
+    #[error("Retriever initialization failed due to chunking error: {0}")]
+    Chunk(#[from] ChunkDocumentError),
 
     /// An error occurred while generating or retrieving an embedding for a document chunk.
     #[error("Retriever initialization failed due to embedding error: {0}")]
@@ -259,6 +262,42 @@ mod tests {
         assert!((results[1].similarity - 1.0).abs() < 0.2);
         assert!((results[2].similarity - 1.0).abs() < 0.6); // Not very similar
         assert!((results[3].similarity - 1.0).abs() < 0.6);
+    }
+
+    #[tokio::test]
+    async fn send_doc_vectors_reuses_stored_embeddings() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.txt" => "The cat sat.",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(4))
+            .try_into()
+            .unwrap();
+        let embedder: Comp<dyn EmbeddingModel> =
+            TryIntoComp(MockEmbedderExtension::new(vec!["the", "cat"]))
+                .try_into()
+                .unwrap();
+        let stored = Embedding::from(vec![42.0]);
+
+        let mut doc = collection.document(&dir.join("doc.txt")).await.unwrap();
+        {
+            let mut text = doc.chunked_text(&chunker).await.unwrap();
+            let mut part = text.parts_mut().next().unwrap();
+            part.chunks_mut()[0]
+                .embeddings
+                .insert(embedder.metadata_id(), stored.clone());
+        }
+
+        let utils = Arc::new((chunker, embedder));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        Retriever::send_doc_vectors(doc, utils, tx).await.unwrap();
+
+        let (_, vectors) = rx.recv().await.unwrap();
+        assert_eq!(vectors.len(), 3);
+        assert_eq!(vectors[0].2.as_ref(), stored.as_ref());
+        assert_ne!(vectors[1].2.as_ref(), stored.as_ref());
     }
 
     #[tokio::test]
