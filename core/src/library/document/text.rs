@@ -253,6 +253,24 @@ impl<'a> Text<'a> {
     }
 }
 
+impl<'a> Text<'a, &'a cache::ChunkCache> {
+    pub fn chunks(&self) -> impl Iterator<Item = ChunkRef<'_>> {
+        self.parts().flat_map(|part| part.chunks())
+    }
+
+    pub fn part(&self, part_id: &str) -> Option<Part<'_, &[ChunkData]>> {
+        self.parts().find(|part| part.id() == part_id)
+    }
+
+    pub fn parts(&self) -> impl ExactSizeIterator<Item = Part<'_, &[ChunkData]>> {
+        let chunk_cache: &cache::ChunkCache = self.chunks;
+        self.data.parts.iter().map(move |data| Part {
+            data,
+            chunks: chunk_cache.part(data.id()),
+        })
+    }
+}
+
 impl<'a> Text<'a, &'a mut cache::ChunkCache> {
     pub fn chunks(&self) -> impl Iterator<Item = ChunkRef<'_>> {
         self.parts().flat_map(|part| part.chunks())
@@ -355,6 +373,13 @@ impl<'a> Part<'a, &'a [ChunkData]> {
     pub fn chunks(&self) -> impl Iterator<Item = ChunkRef<'a>> + use<'a> {
         chunk_refs(self.data.content(), self.chunks)
     }
+
+    pub fn chunk(&self, idx: usize) -> Option<ChunkRef<'a>> {
+        self.chunks.get(idx).map(|data| ChunkRef {
+            source: self.content(),
+            data,
+        })
+    }
 }
 
 impl<'a> Part<'a, &'a mut [ChunkData]> {
@@ -410,6 +435,39 @@ mod tests {
 
     fn contents<'a>(chunks: impl Iterator<Item = ChunkRef<'a>>) -> Vec<String> {
         chunks.map(|c| c.content().to_string()).collect()
+    }
+
+    #[test]
+    fn read_only_view_yields_chunks_of_validated_cache() {
+        let text = sample_text();
+        let mut cache = empty_cache();
+        cache.make_valid(&text.view(), &chunker()).unwrap();
+        let view = Text {
+            data: &text,
+            chunks: &cache,
+        };
+
+        assert_eq!(contents(view.chunks()), vec!["hello", " worl", "d", "xyz"]);
+        assert_eq!(
+            contents(view.part("a").unwrap().chunks()),
+            vec!["hello", " worl", "d"]
+        );
+        assert!(view.part("missing").is_none());
+    }
+
+    #[test]
+    fn part_chunk_returns_chunk_by_index_or_none_past_end() {
+        let text = sample_text();
+        let mut cache = empty_cache();
+        cache.make_valid(&text.view(), &chunker()).unwrap();
+        let view = Text {
+            data: &text,
+            chunks: &cache,
+        };
+        let part_b = view.part("b").unwrap();
+
+        assert_eq!(part_b.chunk(0).unwrap().content(), "xyz");
+        assert!(part_b.chunk(1).is_none());
     }
 
     #[test]
