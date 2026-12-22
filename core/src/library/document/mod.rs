@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     chunking::{Chunker, ChunkerError},
-    extension::Comp,
+    extension::{Comp, Id},
     library::{
         ATTACHMENTS_DIR, AccessLibraryError, Collection, HashValue, METADATA_EXTENSION, Tag,
         document::{cache::Cache, text::TextData},
@@ -165,6 +165,7 @@ impl Document {
     /// Returns an iterator over all chunks in the document for the given chunker.
     async fn chunks(&mut self, chunker: &Comp<dyn Chunker>) -> Result<Chunks<'_>, ChunkerError> {
         let chunker_id = chunker.metadata_id();
+        let chunker_key = Id::<dyn Chunker>::from(chunker).hashed_alias();
         // Get reference to text with lifetime tied to `self.text` only, not to `self` as a whole
         if let Err(e) = self.text().await {
             error!(
@@ -190,9 +191,9 @@ impl Document {
             .map(|ext_cache| ext_cache.hash == Some(text_hash))
             .unwrap_or(false);
 
-        let read_cache = self.read_cache_file(format!(".chunks_{}.yaml", chunker_id).as_str());
+        let read_cache = self.read_cache_file(format!(".chunks_{}.yaml", chunker_key).as_str());
         let chunker_cache =
-            Self::load_chunker_cache(&mut self.chunker_cache, &chunker_id, read_cache, |e| {
+            Self::load_chunker_cache(&mut self.chunker_cache, &chunker_key, read_cache, |e| {
                 warn!(
                     "Failed to load chunk cache for chunker '{}': {}, creating new cache",
                     chunker.metadata_id(),
@@ -223,7 +224,7 @@ impl Document {
         }
 
         Ok(Chunks {
-            chunker_id: chunker.metadata_id(),
+            chunker_id: Id::from(chunker),
             text_parts: text.part_data(),
             data: chunker_cache,
             chunk_idx: 0,
@@ -237,14 +238,15 @@ impl Document {
         chunker: &Comp<dyn Chunker>,
     ) -> Result<impl Iterator<Item = ChunkMut<'_>>, ChunkerError> {
         // Ensure chunk cache is valid
-        let chunker_id = chunker.metadata_id();
+        let chunker_id = Id::<dyn Chunker>::from(chunker);
+        let chunker_key = chunker_id.hashed_alias();
         self.chunks(chunker).await?;
 
         // Get reference to text parts with lifetime tied to `self.text` only, not to `self` as a whole
         if let Err(e) = self.text().await {
             error!(
                 "Failed to load text for document {:?} when trying to get mutable chunks for chunker '{}': {}",
-                self.absolute_path, chunker_id, e
+                self.absolute_path, chunker_key, e
             );
             // Same issue and solution as in `chunks()`
             todo!("Handle error when loading text for chunks");
@@ -253,7 +255,7 @@ impl Document {
 
         let with_text_part = self
             .chunker_cache
-            .get_mut(&chunker_id)
+            .get_mut(&chunker_key)
             .unwrap()
             .iter_mut()
             .map(|(text_id, chunks)| {
@@ -267,11 +269,11 @@ impl Document {
                 .map(move |(idx, chunk_cache)| (text_id, text, chunk_cache, idx))
         });
 
-        let chunks = chunk_parts.map(|(text_id, text, chunk_cache, idx)| ChunkMut {
+        let chunks = chunk_parts.map(move |(text_id, text, chunk_cache, idx)| ChunkMut {
             text,
             data: chunk_cache,
             idx: ChunkIdx {
-                chunker_id: chunker.metadata_id().to_string(),
+                chunker_id: chunker_id.clone(),
                 text_part_id: text_id.clone(),
                 chunk_idx: idx,
             },
@@ -300,16 +302,19 @@ impl Document {
             .find(|p| p.id() == &idx.text_part_id)
             .ok_or_else(|| GetChunkError::NoSuchTextPart(idx.text_part_id.clone()))?;
         self.chunker_cache
-            .get(&idx.chunker_id)
-            .ok_or_else(|| GetChunkError::CacheNotLoaded(idx.chunker_id.clone()))?
+            .get(&idx.chunker_id.hashed_alias())
+            .ok_or_else(|| GetChunkError::CacheNotLoaded(idx.chunker_id.hashed_alias()))?
             .get(&idx.text_part_id)
             .ok_or_else(|| {
-                GetChunkError::TextPartNotChunked(idx.chunker_id.clone(), idx.text_part_id.clone())
+                GetChunkError::TextPartNotChunked(
+                    idx.chunker_id.hashed_alias(),
+                    idx.text_part_id.clone(),
+                )
             })?
             .get(idx.chunk_idx)
             .ok_or_else(|| {
                 GetChunkError::ChunkIdxOutOfBounds(
-                    idx.chunker_id.clone(),
+                    idx.chunker_id.hashed_alias(),
                     idx.text_part_id.clone(),
                     idx.chunk_idx,
                 )
@@ -341,16 +346,19 @@ impl Document {
             .find(|p| p.id() == &idx.text_part_id)
             .ok_or_else(|| GetChunkError::NoSuchTextPart(idx.text_part_id.clone()))?;
         self.chunker_cache
-            .get_mut(&idx.chunker_id)
-            .ok_or_else(|| GetChunkError::CacheNotLoaded(idx.chunker_id.clone()))?
+            .get_mut(&idx.chunker_id.hashed_alias())
+            .ok_or_else(|| GetChunkError::CacheNotLoaded(idx.chunker_id.hashed_alias()))?
             .get_mut(&idx.text_part_id)
             .ok_or_else(|| {
-                GetChunkError::TextPartNotChunked(idx.chunker_id.clone(), idx.text_part_id.clone())
+                GetChunkError::TextPartNotChunked(
+                    idx.chunker_id.hashed_alias(),
+                    idx.text_part_id.clone(),
+                )
             })?
             .get_mut(idx.chunk_idx)
             .ok_or_else(|| {
                 GetChunkError::ChunkIdxOutOfBounds(
-                    idx.chunker_id.clone(),
+                    idx.chunker_id.hashed_alias(),
                     idx.text_part_id.clone(),
                     idx.chunk_idx,
                 )

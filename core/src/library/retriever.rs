@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     chunking::{Chunker, ChunkerError},
     embedding::{Embedding, EmbeddingError, EmbeddingModel},
-    extension::Comp,
+    extension::{Comp, Id},
     library::{AccessLibraryError, ChunkIdx, Collection, Document, HashValue, Scope},
     vector_store::{DocVersionId, VectorView},
 };
@@ -173,7 +173,8 @@ impl Retriever {
                     assert_eq!(hash, &r.doc_hash);
                     trace!("Loading doc {} from disk for top-k result", path.display());
                     let mut doc = self.collection.document(path).await?;
-                    doc.chunker_cache_mut(&self.chunker.metadata_id()).await?;
+                    doc.chunker_cache_mut(&Id::<dyn Chunker>::from(&self.chunker).hashed_alias())
+                        .await?;
                     Arc::new(doc)
                 }
             };

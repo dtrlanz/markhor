@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
+    chunking::Chunker,
     embedding::Embedding,
+    extension::Id,
     library::{HashValue, document::text::PartData},
 };
 
 pub struct Chunks<'a> {
-    pub(crate) chunker_id: String,
+    pub(crate) chunker_id: Id<dyn Chunker>,
     pub(crate) text_parts: &'a [PartData],
     pub(crate) data: &'a HashMap<String, Vec<ChunkCache>>,
     pub(crate) chunk_idx: usize,
@@ -117,7 +119,7 @@ impl<'a> ChunkMut<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChunkIdx {
     // TODO: make this more efficient by using numeric IDs for chunkers and text parts instead of strings
-    pub(crate) chunker_id: String,
+    pub(crate) chunker_id: Id<dyn Chunker>,
     pub(crate) text_part_id: String,
     pub(crate) chunk_idx: usize,
 }
@@ -126,12 +128,12 @@ pub struct ChunkIdx {
 #[cfg(test)]
 impl ChunkIdx {
     pub(crate) fn new(
-        chunker_id: impl Into<String>,
+        chunker_id: Id<dyn Chunker>,
         text_part_id: impl Into<String>,
         chunk_idx: usize,
     ) -> Self {
         Self {
-            chunker_id: chunker_id.into(),
+            chunker_id,
             text_part_id: text_part_id.into(),
             chunk_idx,
         }
