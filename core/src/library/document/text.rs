@@ -33,6 +33,10 @@ impl TextData {
         }
     }
 
+    pub(super) fn view_mut(&mut self) -> TextMut<'_> {
+        TextMut { data: self }
+    }
+
     pub fn hash(&self) -> HashValue {
         self.hash
             .get_or_init(|| {
@@ -307,6 +311,46 @@ impl<'a, C> Part<'a, C> {
     }
 }
 
+#[derive(Debug)]
+pub struct TextMut<'a> {
+    data: &'a mut TextData,
+}
+
+impl TextMut<'_> {
+    pub fn hash(&self) -> HashValue {
+        self.data.hash()
+    }
+
+    pub fn push_part(&mut self, id: impl Into<String>, content: impl Into<String>) {
+        self.data.push_part(id, content);
+    }
+
+    pub fn parts_mut(&mut self) -> impl ExactSizeIterator<Item = PartMut<'_>> {
+        // Parts may be mutated through the returned views, so invalidate the hash
+        self.data.hash = OnceLock::new();
+        self.data.parts.iter_mut().map(|data| PartMut { data })
+    }
+}
+
+#[derive(Debug)]
+pub struct PartMut<'a> {
+    data: &'a mut PartData,
+}
+
+impl PartMut<'_> {
+    pub fn id(&self) -> &str {
+        self.data.id()
+    }
+
+    pub fn content(&self) -> &str {
+        self.data.content()
+    }
+
+    pub fn content_mut(&mut self) -> &mut String {
+        self.data.content_mut()
+    }
+}
+
 impl<'a> Part<'a, &'a [ChunkData]> {
     pub fn chunks(&self) -> impl Iterator<Item = ChunkRef<'a>> + use<'a> {
         chunk_refs(self.data.content(), self.chunks)
@@ -428,5 +472,25 @@ mod tests {
                 .all(|c| !c.embeddings.contains_key("m"))
         );
         assert!(cache.part("b")[0].embeddings.contains_key("m"));
+    }
+
+    #[test]
+    fn mutating_part_content_via_text_mut_invalidates_hash() {
+        let mut text = sample_text();
+        let before = text.hash();
+
+        {
+            let mut view = text.view_mut();
+            for mut part in view.parts_mut() {
+                if part.id() == "a" {
+                    part.content_mut().push_str("!");
+                }
+            }
+        }
+
+        assert_ne!(text.hash(), before);
+        assert_eq!(text.part_data()[0].id(), "a");
+        assert_eq!(text.part_data()[0].content(), "hello world!");
+        assert_eq!(text.part_data()[1].content(), "xyz");
     }
 }

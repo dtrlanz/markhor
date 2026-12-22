@@ -26,7 +26,7 @@ mod cache;
 pub mod chunks;
 pub mod text;
 use chunks::{Chunk, ChunkCache, ChunkIdx, ChunkMut, Chunks, GetChunkError};
-pub use text::{Part, Text};
+pub use text::{Part, Text, TextMut};
 
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -104,8 +104,8 @@ impl Document {
             .view())
     }
 
-    pub async fn text_mut(&mut self) -> Result<&mut TextData, AccessLibraryError> {
-        Ok(self.text.get_mut().unwrap())
+    pub async fn text_mut(&mut self) -> Result<TextMut<'_>, AccessLibraryError> {
+        Ok(self.text.get_mut().unwrap().view_mut())
     }
 
     pub fn metadata(&self) -> &DocumentMetadata {
@@ -557,7 +557,7 @@ impl Document {
         if self.metadata.source_is_text() {
             let content = fs::read_to_string(&self.absolute_path).await?;
             if !content.is_empty() {
-                self.text_mut().await?.import(Some(&content), None);
+                self.text.get_mut().unwrap().import(Some(&content), None);
             }
         }
         self.save().await
@@ -1281,11 +1281,11 @@ extensions:
             .await
             .unwrap();
         let initial_doc_hash = doc.doc_hash().await.unwrap();
-        let text = doc.text_mut().await.unwrap();
+        let mut text = doc.text_mut().await.unwrap();
         let initial_text_hash = text.hash();
 
         // Update text and check that hashes change
-        text.parts_mut()[0].content_mut().push_str("!");
+        text.parts_mut().next().unwrap().content_mut().push_str("!");
         let updated_text_hash = text.hash();
         let updated_doc_hash = doc.doc_hash().await.unwrap();
 
@@ -1309,10 +1309,7 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::SourceFile;
         // Set text
-        doc.text_mut()
-            .await
-            .unwrap()
-            .import(Some("Hello world"), None);
+        doc.text.get_mut().unwrap().import(Some("Hello world"), None);
 
         // Save
         doc.save().await.unwrap();
@@ -1342,10 +1339,7 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::MetadataFile;
         // Set text
-        doc.text_mut()
-            .await
-            .unwrap()
-            .import(Some("Hello world"), None);
+        doc.text.get_mut().unwrap().import(Some("Hello world"), None);
 
         // Save
         doc.save().await.unwrap();
@@ -1379,10 +1373,7 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::MetadataFile;
         // Set text
-        doc.text_mut()
-            .await
-            .unwrap()
-            .import(Some("Hello world"), None);
+        doc.text.get_mut().unwrap().import(Some("Hello world"), None);
 
         // Save
         doc.save().await.unwrap();
@@ -1868,10 +1859,7 @@ extensions:
         )
         .await
         .unwrap();
-        doc.text_mut()
-            .await
-            .unwrap()
-            .import(Some("Hello world"), None);
+        doc.text.get_mut().unwrap().import(Some("Hello world"), None);
         doc.save().await.unwrap();
 
         let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
@@ -2155,7 +2143,7 @@ extensions:
         assert_eq!(doc.metadata.metadata_location, MetadataLocation::None);
 
         doc.metadata.required_permissions = Vec::new();
-        doc.text_mut().await.unwrap().import(Some("changed"), None);
+        doc.text.get_mut().unwrap().import(Some("changed"), None);
         let err = doc.save().await.unwrap_err();
         assert!(
             matches!(

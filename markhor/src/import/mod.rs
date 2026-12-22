@@ -209,7 +209,7 @@ async fn store_text(
         parts.push(("".into(), blocks.join("\n\n")));
     }
 
-    let text = doc.text_mut().await?;
+    let mut text = doc.text_mut().await?;
     for (id, content) in parts {
         text.push_part(id, content);
     }
