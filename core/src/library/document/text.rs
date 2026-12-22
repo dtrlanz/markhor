@@ -240,7 +240,7 @@ impl<'a> Text<'a> {
         self.data.parts()
     }
 
-    fn with_chunks(
+    pub(crate) fn with_chunks(
         self,
         chunk_cache: &'a mut cache::ChunkCache,
         chunker: &Comp<dyn Chunker>,

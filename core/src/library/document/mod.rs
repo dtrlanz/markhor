@@ -121,9 +121,15 @@ impl Document {
     /// Chunks the document text with `chunker` and returns the text with access to its chunks.
     pub async fn chunked_text(
         &mut self,
-        _chunker: &Comp<dyn Chunker>,
+        chunker: &Comp<dyn Chunker>,
     ) -> Result<Text<'_, &mut cache::ChunkCache>, ChunkDocumentError> {
-        todo!("chunked_text")
+        let text = self
+            .text
+            .get_or_init(|| async { unimplemented!() })
+            .await
+            .view();
+        let chunk_cache = self.cache.chunks(chunker.into()).await?;
+        Ok(text.with_chunks(chunk_cache, chunker)?)
     }
 
     pub fn metadata(&self) -> &DocumentMetadata {
@@ -1400,7 +1406,10 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::SourceFile;
         // Set text
-        doc.text.get_mut().unwrap().import(Some("Hello world"), None);
+        doc.text
+            .get_mut()
+            .unwrap()
+            .import(Some("Hello world"), None);
 
         // Save
         doc.save().await.unwrap();
@@ -1430,7 +1439,10 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::MetadataFile;
         // Set text
-        doc.text.get_mut().unwrap().import(Some("Hello world"), None);
+        doc.text
+            .get_mut()
+            .unwrap()
+            .import(Some("Hello world"), None);
 
         // Save
         doc.save().await.unwrap();
@@ -1464,7 +1476,10 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::MetadataFile;
         // Set text
-        doc.text.get_mut().unwrap().import(Some("Hello world"), None);
+        doc.text
+            .get_mut()
+            .unwrap()
+            .import(Some("Hello world"), None);
 
         // Save
         doc.save().await.unwrap();
@@ -1950,7 +1965,10 @@ extensions:
         )
         .await
         .unwrap();
-        doc.text.get_mut().unwrap().import(Some("Hello world"), None);
+        doc.text
+            .get_mut()
+            .unwrap()
+            .import(Some("Hello world"), None);
         doc.save().await.unwrap();
 
         let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
