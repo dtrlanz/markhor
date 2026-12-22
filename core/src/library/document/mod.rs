@@ -53,6 +53,15 @@ pub enum ChunkDocumentError {
     Chunker(#[from] ChunkerError),
 }
 
+/// Errors that can occur when reading a document's already-chunked text.
+#[derive(Debug, thiserror::Error)]
+pub enum GetChunkedTextError {
+    #[error("cache for this chunker has not been loaded or initialized")]
+    CacheNotLoaded,
+    #[error("chunks are out of date with the document text")]
+    CacheOutdated,
+}
+
 /// Contents of the source file for [`Document::create`].
 #[derive(Debug)]
 pub enum NewSource<'a> {
@@ -130,6 +139,26 @@ impl Document {
             .view();
         let chunk_cache = self.cache.chunks(chunker.into()).await?;
         Ok(text.with_chunks(chunk_cache, chunker)?)
+    }
+
+    /// Returns the text with read-only access to chunks previously created by [`Self::chunked_text`]
+    /// for `chunker`. Unlike `chunked_text`, this never chunks or loads anything.
+    pub(crate) fn loaded_text(
+        &self,
+        chunker: &Id<dyn Chunker>,
+    ) -> Result<Text<'_, &cache::ChunkCache>, GetChunkedTextError> {
+        // Chunks can only be loaded after the text, so unloaded text means unloaded chunks.
+        let text = self
+            .text
+            .get()
+            .ok_or(GetChunkedTextError::CacheNotLoaded)?
+            .view();
+        let chunk_cache = self
+            .cache
+            .loaded_chunks(chunker)
+            .ok_or(GetChunkedTextError::CacheNotLoaded)?;
+        text.with_loaded_chunks(chunk_cache)
+            .ok_or(GetChunkedTextError::CacheOutdated)
     }
 
     pub fn metadata(&self) -> &DocumentMetadata {
@@ -1324,6 +1353,87 @@ extensions:
         let text = doc.chunked_text(&chunker).await.unwrap();
         let chunk_texts: Vec<String> = text.chunks().map(|c| c.content().to_string()).collect();
         assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
+    }
+
+    #[tokio::test]
+    async fn loaded_text_exposes_chunks_after_chunked_text() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let id = crate::extension::Id::<dyn Chunker>::from(&chunker);
+        doc.chunked_text(&chunker).await.unwrap();
+
+        let text = doc.loaded_text(&id).unwrap();
+        let chunk_texts: Vec<String> = text.chunks().map(|c| c.content().to_string()).collect();
+        assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
+    }
+
+    #[tokio::test]
+    async fn loaded_text_reports_chunker_not_loaded() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let other: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(3))
+            .try_into()
+            .unwrap();
+        let id = crate::extension::Id::<dyn Chunker>::from(&chunker);
+        let other_id = crate::extension::Id::<dyn Chunker>::from(&other);
+
+        assert!(matches!(
+            doc.loaded_text(&id),
+            Err(GetChunkedTextError::CacheNotLoaded)
+        ));
+
+        // Chunks loaded for one chunker do not make another chunker's chunks available
+        doc.chunked_text(&other).await.unwrap();
+        assert!(matches!(
+            doc.loaded_text(&id),
+            Err(GetChunkedTextError::CacheNotLoaded)
+        ));
+        assert!(doc.loaded_text(&other_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn loaded_text_reports_cache_outdated_after_text_change() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let id = crate::extension::Id::<dyn Chunker>::from(&chunker);
+        doc.chunked_text(&chunker).await.unwrap();
+
+        doc.text_mut().await.unwrap().push_part("extra", " more");
+
+        assert!(matches!(
+            doc.loaded_text(&id),
+            Err(GetChunkedTextError::CacheOutdated)
+        ));
     }
 
     #[tokio::test]

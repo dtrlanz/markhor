@@ -251,6 +251,17 @@ impl<'a> Text<'a> {
             chunks: chunk_cache,
         })
     }
+
+    /// Returns `None` if `chunk_cache` was not validated against the current text.
+    pub(crate) fn with_loaded_chunks(
+        self,
+        chunk_cache: &'a cache::ChunkCache,
+    ) -> Option<Text<'a, &'a cache::ChunkCache>> {
+        chunk_cache.is_valid(&self).then_some(Text {
+            data: self.data,
+            chunks: chunk_cache,
+        })
+    }
 }
 
 impl<'a> Text<'a, &'a cache::ChunkCache> {

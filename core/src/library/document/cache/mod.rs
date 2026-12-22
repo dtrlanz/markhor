@@ -96,6 +96,14 @@ impl Cache {
         }
     }
 
+    /// Returns the chunk cache for `chunker_id` if it is already loaded. Does not touch the disk.
+    pub(crate) fn loaded_chunks(
+        &self,
+        chunker_id: &extension::Id<dyn Chunker>,
+    ) -> Option<&ChunkCache> {
+        self.chunks.get(chunker_id).map(|(_, cache)| cache)
+    }
+
     pub async fn save(&self) -> io::Result<()> {
         if self.chunks.is_empty() {
             return Ok(());
