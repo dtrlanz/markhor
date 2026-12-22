@@ -162,7 +162,7 @@ impl Retriever {
         &self,
         query: Embedding,
         k: usize,
-    ) -> Result<Vec<(Arc<Document>, ChunkIdx, f32)>, AccessLibraryError> {
+    ) -> Result<Vec<(Arc<Document>, ChunkIdx, f32)>, RetrieveTopKError> {
         let results = self.embeddings.top_k(query, k).await;
         // TODO: load docs concurrently
         let mut output = Vec::new();
@@ -176,8 +176,8 @@ impl Retriever {
                     assert_eq!(hash, &r.doc_hash);
                     trace!("Loading doc {} from disk for top-k result", path.display());
                     let mut doc = self.collection.document(path).await?;
-                    doc.chunker_cache_mut(&Id::<dyn Chunker>::from(&self.chunker).hashed_alias())
-                        .await?;
+                    // Load the chunks so the result can be read through `Document::loaded_text`
+                    doc.chunked_text(&self.chunker).await?;
                     Arc::new(doc)
                 }
             };
@@ -185,6 +185,18 @@ impl Retriever {
         }
         Ok(output)
     }
+}
+
+/// Errors that can occur when retrieving the top-k chunks for a query.
+#[derive(Debug, thiserror::Error)]
+pub enum RetrieveTopKError {
+    /// An error occurred while loading a document from the collection.
+    #[error("Retrieving top-k chunks failed due to error accessing library: {0}")]
+    Library(#[from] AccessLibraryError),
+
+    /// An error occurred while chunking a loaded document.
+    #[error("Retrieving top-k chunks failed due to chunking error: {0}")]
+    Chunk(#[from] ChunkDocumentError),
 }
 
 enum IncludedDoc {
@@ -339,12 +351,16 @@ mod tests {
         assert_eq!(results.len(), 4);
         let chunks = results
             .iter()
-            .map(|(doc, chunk_idx, _sim)| doc.chunk(chunk_idx.clone()).unwrap())
+            .map(|(doc, idx, _sim)| {
+                let text = doc.loaded_text(&idx.chunker_id).unwrap();
+                let part = text.part(&idx.text_part_id).unwrap();
+                part.chunk(idx.chunk_idx).unwrap().content().to_string()
+            })
             .collect::<Vec<_>>();
-        assert_eq!(chunks[0].text(), "The cat sat on the big mat. ");
-        assert_eq!(chunks[1].text(), "The dog sat on the big mat.");
-        assert_eq!(chunks[2].text(), "The one bug is big and fat. ");
-        assert_eq!(chunks[3].text(), "The other bug is small and s");
+        assert_eq!(chunks[0], "The cat sat on the big mat. ");
+        assert_eq!(chunks[1], "The dog sat on the big mat.");
+        assert_eq!(chunks[2], "The one bug is big and fat. ");
+        assert_eq!(chunks[3], "The other bug is small and s");
         dir.iter();
     }
 }
