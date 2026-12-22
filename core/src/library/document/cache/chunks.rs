@@ -32,7 +32,7 @@ impl ChunkCache {
         }
     }
 
-    pub(super) fn is_for(&self, chunker_id: &Id<dyn Chunker>) -> bool {
+    pub(in crate::library::document) fn is_for(&self, chunker_id: &Id<dyn Chunker>) -> bool {
         self.chunker == chunker_id.hashed_alias()
     }
 

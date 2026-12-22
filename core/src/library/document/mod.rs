@@ -883,7 +883,9 @@ impl Document {
         self.write_cache_file(".cache.yaml", &self.doc_cache)
             .await?;
 
-        // Save chunk cache to chunk cache file for each chunker
+        self.cache.save().await?;
+
+        // Old chunk cache is still read by the retriever until it is migrated; removed with the old API
         for (chunker_id, chunk_cache) in &self.chunker_cache {
             self.write_cache_file(format!(".chunks_{}.yaml", chunker_id).as_str(), chunk_cache)
                 .await?;
@@ -1308,26 +1310,52 @@ extensions:
             Some("hello world")
         );
 
-        let chunker = TryIntoComp(FixedSizeChunkerExtension::new(5))
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
             .try_into()
             .unwrap();
-        let mut chunks: Vec<_> = doc.chunks_mut(&chunker).await.unwrap().collect();
+        {
+            let mut text = doc.chunked_text(&chunker).await.unwrap();
+            let chunk_texts: Vec<String> = text
+                .chunks()
+                .map(|chunk| chunk.content().to_string())
+                .collect();
+            assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
 
-        let chunk_texts: Vec<&str> = chunks.iter().map(|chunk| chunk.text()).collect();
-        assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
-
-        for (n, chunk) in chunks.iter_mut().enumerate() {
-            assert!(chunk.embedding("embedder").is_none());
-            chunk
-                .embedding_entry(String::from("embedder"))
-                .or_insert(Embedding::from(vec![n as f32]));
+            let mut n = 0;
+            for mut part in text.parts_mut() {
+                for chunk in part.chunks_mut() {
+                    assert!(chunk.embeddings.get("embedder").is_none());
+                    chunk
+                        .embeddings
+                        .insert("embedder".into(), Embedding::from(vec![n as f32]));
+                    n += 1;
+                }
+            }
         }
+        doc.save().await.unwrap();
 
-        let chunks: Vec<_> = doc.chunks(&chunker).await.unwrap().collect();
-        for (n, chunk) in chunks.iter().enumerate() {
-            let embedding = chunk.embedding("embedder").unwrap();
-            assert_eq!(embedding.as_ref(), &[n as f32]);
-        }
+        // Embeddings must survive a reload from disk
+        let mut reopened = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let mut text = reopened.chunked_text(&chunker).await.unwrap();
+        let embeddings: Vec<_> = text
+            .parts_mut()
+            .flat_map(|mut part| {
+                part.chunks_mut()
+                    .iter()
+                    .map(|chunk| chunk.embeddings.get("embedder").cloned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            embeddings,
+            vec![
+                Some(Embedding::from(vec![0.0])),
+                Some(Embedding::from(vec![1.0])),
+                Some(Embedding::from(vec![2.0])),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1665,41 +1693,22 @@ extensions:
             .await
             .unwrap();
 
-        // Create chunk cache for a chunker
-        let chunker_id = "test_chunker".to_string();
-        let text_part_id = String::new();
-        doc.chunker_cache.insert(
-            chunker_id.clone(),
-            HashMap::from([(
-                text_part_id.clone(),
-                vec![
-                    ChunkCache {
-                        text_range: 0..5,
-                        hash: HashValue::from("hello"),
-                        embeddings: HashMap::new(),
-                    },
-                    ChunkCache {
-                        text_range: 5..11,
-                        hash: HashValue::from(" world"),
-                        embeddings: HashMap::new(),
-                    },
-                ],
-            )]),
-        );
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let id = Id::<dyn Chunker>::from(&chunker);
+        doc.chunked_text(&chunker).await.unwrap();
 
-        // Save
         doc.save().await.unwrap();
 
-        // Check chunk cache file
-        let cache_content = fs::read_to_string(
-            &dir.join(ATTACHMENTS_DIR)
-                .join("doc.md")
-                .join(format!(".chunks_{}.yaml", chunker_id)),
+        let attachments = dir.join(ATTACHMENTS_DIR).join("doc.md");
+        let saved: cache::ChunkCache = serde_json::from_slice(
+            &fs::read(attachments.join(format!(".{}.json", id.lossy_alias())))
+                .await
+                .unwrap(),
         )
-        .await
         .unwrap();
-        let expected_cache = serde_yaml_ng::to_string(&doc.chunker_cache.get(&chunker_id)).unwrap();
-        assert_eq!(cache_content, expected_cache);
+        assert!(saved.is_for(&id));
     }
 
     #[tokio::test]
