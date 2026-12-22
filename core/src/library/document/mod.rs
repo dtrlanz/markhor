@@ -43,6 +43,16 @@ pub struct Document {
     chunker_cache: HashMap<String, HashMap<String, Vec<ChunkCache>>>,
 }
 
+/// Errors that can occur when chunking a document's text.
+#[derive(Debug, thiserror::Error)]
+pub enum ChunkDocumentError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Chunker(#[from] ChunkerError),
+}
+
 /// Contents of the source file for [`Document::create`].
 #[derive(Debug)]
 pub enum NewSource<'a> {
@@ -106,6 +116,14 @@ impl Document {
 
     pub async fn text_mut(&mut self) -> Result<TextMut<'_>, AccessLibraryError> {
         Ok(self.text.get_mut().unwrap().view_mut())
+    }
+
+    /// Chunks the document text with `chunker` and returns the text with access to its chunks.
+    pub async fn chunked_text(
+        &mut self,
+        _chunker: &Comp<dyn Chunker>,
+    ) -> Result<Text<'_, &mut cache::ChunkCache>, ChunkDocumentError> {
+        todo!("chunked_text")
     }
 
     pub fn metadata(&self) -> &DocumentMetadata {
@@ -1267,6 +1285,79 @@ extensions:
             let embedding = chunk.embedding("embedder").unwrap();
             assert_eq!(embedding.as_ref(), &[n as f32]);
         }
+    }
+
+    #[tokio::test]
+    async fn chunked_text_exposes_chunks_of_text() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let chunker = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+
+        let text = doc.chunked_text(&chunker).await.unwrap();
+        let chunk_texts: Vec<String> = text.chunks().map(|c| c.content().to_string()).collect();
+        assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
+
+        // Repeated calls with the same chunker return the same chunks
+        let text = doc.chunked_text(&chunker).await.unwrap();
+        let chunk_texts: Vec<String> = text.chunks().map(|c| c.content().to_string()).collect();
+        assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
+    }
+
+    #[tokio::test]
+    async fn chunked_text_reports_chunker_failure() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        // Chunk size 0 makes the test chunker fail
+        let chunker = TryIntoComp(FixedSizeChunkerExtension::new(0))
+            .try_into()
+            .unwrap();
+
+        let result = doc.chunked_text(&chunker).await;
+        assert!(matches!(
+            result,
+            Err(ChunkDocumentError::Chunker(ChunkerError::Configuration(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn chunked_text_reports_unreadable_chunk_cache() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        // Corrupt the chunk cache file that the chunker would load from
+        let cache_dir = dir.join(ATTACHMENTS_DIR).join("doc.md");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let alias = crate::extension::Id::<dyn Chunker>::from(&chunker).lossy_alias();
+        std::fs::write(cache_dir.join(format!(".{alias}.json")), "not json").unwrap();
+
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+
+        let result = doc.chunked_text(&chunker).await;
+        assert!(matches!(result, Err(ChunkDocumentError::Io(_))));
     }
 
     #[tokio::test]
