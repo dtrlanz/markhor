@@ -121,7 +121,7 @@ mod tests {
     use crate::{
         chunking::test_chunker::{FixedSizeChunker, FixedSizeChunkerExtension},
         extension::{Comp, Extension, TryIntoComp},
-        library::{PartData, TextData},
+        library::document::text::{PartData, TextData},
     };
     use std::collections::HashSet;
     use tempfile::tempdir;
@@ -184,7 +184,7 @@ mod tests {
     async fn reload_restores_validated_chunks() {
         let dir = tempdir().unwrap();
         let id = chunker_id(FixedSizeChunkerExtension::new(5));
-        let text: TextData = [PartData::new("a", "hello world")].into_iter().collect();
+        let text_data: TextData = [PartData::new("a", "hello world")].into_iter().collect();
         let chunker = fixed_size_comp();
 
         let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
@@ -192,13 +192,13 @@ mod tests {
             .chunks(id.clone())
             .await
             .unwrap()
-            .make_valid(&text, &chunker)
+            .make_valid(&text_data.view(), &chunker)
             .unwrap();
         cache.save().await.unwrap();
 
         let mut reloaded = Cache::with_cache_dir(dir.path().to_path_buf());
         let loaded = reloaded.chunks(id).await.unwrap();
-        assert!(loaded.is_valid(&text));
+        assert!(loaded.is_valid(&text_data.view()));
         assert_eq!(loaded.part("a").len(), 3);
     }
 

@@ -16,7 +16,7 @@ use crate::{
     extension::Comp,
     library::{
         ATTACHMENTS_DIR, AccessLibraryError, Collection, HashValue, METADATA_EXTENSION, Tag,
-        document::cache::Cache,
+        document::{cache::Cache, text::TextData},
     },
     markdown::{ToMarkdown, WITH_MILESTONES},
     permissions::{Permission, Restricted, normalize, permission_by_name},
@@ -26,7 +26,7 @@ mod cache;
 pub mod chunks;
 pub mod text;
 use chunks::{Chunk, ChunkCache, ChunkIdx, ChunkMut, Chunks, GetChunkError};
-pub use text::{Part, PartData, Text, TextData};
+pub use text::{Part, Text};
 
 #[derive(Debug, Clone)]
 pub struct Document {

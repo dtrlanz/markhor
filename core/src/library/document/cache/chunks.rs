@@ -7,7 +7,7 @@ use crate::{
     chunking::{Chunker, ChunkerError},
     embedding::Embedding,
     extension::{Comp, Id},
-    library::{HashValue, TextData},
+    library::{HashValue, Text},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,7 +36,7 @@ impl ChunkCache {
         self.chunker == chunker_id.hashed_alias()
     }
 
-    pub fn is_valid(&self, text: &TextData) -> bool {
+    pub fn is_valid(&self, text: &Text) -> bool {
         self.hash == Some(text.hash())
     }
 
@@ -60,7 +60,7 @@ impl ChunkCache {
 
     pub(crate) fn make_valid(
         &mut self,
-        text: &TextData,
+        text: &Text,
         chunker: &Comp<dyn Chunker>,
     ) -> Result<(), ChunkerError> {
         if self.is_valid(text) {
@@ -136,8 +136,9 @@ impl ChunkData {
 mod tests {
     use super::*;
     use crate::{
-        chunking::test_chunker::FixedSizeChunkerExtension, extension::TryIntoComp,
-        library::PartData,
+        chunking::test_chunker::FixedSizeChunkerExtension,
+        extension::TryIntoComp,
+        library::document::text::{PartData, TextData},
     };
 
     fn chunker() -> Comp<dyn Chunker> {
@@ -150,14 +151,14 @@ mod tests {
         ChunkCache::new(&Id::from(&chunker()))
     }
 
-    fn text(parts: &[(&str, &str)]) -> TextData {
+    fn text_data(parts: &[(&str, &str)]) -> TextData {
         parts
             .iter()
             .map(|(id, content)| PartData::new(*id, *content))
             .collect()
     }
 
-    fn cache_for(text: &TextData) -> ChunkCache {
+    fn cache_for(text: &Text) -> ChunkCache {
         let mut cache = empty_cache();
         cache.make_valid(text, &chunker()).unwrap();
         cache
@@ -174,7 +175,7 @@ mod tests {
         cache.part(part_id)[idx].embeddings.contains_key("m")
     }
 
-    fn contents(text: &TextData, cache: &ChunkCache, part_id: &str) -> Vec<String> {
+    fn contents(text: &Text, cache: &ChunkCache, part_id: &str) -> Vec<String> {
         let source = text
             .parts()
             .find(|p| p.id() == part_id)
@@ -190,68 +191,71 @@ mod tests {
 
     #[test]
     fn edit_to_one_part_keeps_embeddings_of_other_parts() {
-        let original = text(&[("a", "hello world"), ("b", "xyz")]);
-        let mut cache = cache_for(&original);
+        let original = text_data(&[("a", "hello world"), ("b", "xyz")]);
+        let mut cache = cache_for(&original.view());
         tag(&mut cache, "b", 0);
 
-        let edited = text(&[("a", "hello there"), ("b", "xyz")]);
-        cache.make_valid(&edited, &chunker()).unwrap();
+        let edited = text_data(&[("a", "hello there"), ("b", "xyz")]);
+        cache.make_valid(&edited.view(), &chunker()).unwrap();
 
-        assert_eq!(contents(&edited, &cache, "b"), vec!["xyz"]);
+        assert_eq!(contents(&edited.view(), &cache, "b"), vec!["xyz"]);
         assert!(is_tagged(&cache, "b", 0));
     }
 
     #[test]
     fn changed_chunk_is_reset_while_unchanged_neighbours_keep_embeddings() {
-        let original = text(&[("a", "aaaaabbbbb")]);
-        let mut cache = cache_for(&original);
+        let original = text_data(&[("a", "aaaaabbbbb")]);
+        let mut cache = cache_for(&original.view());
         tag(&mut cache, "a", 0);
         tag(&mut cache, "a", 1);
 
-        let edited = text(&[("a", "aaaaaccccc")]);
-        cache.make_valid(&edited, &chunker()).unwrap();
+        let edited = text_data(&[("a", "aaaaaccccc")]);
+        cache.make_valid(&edited.view(), &chunker()).unwrap();
 
-        assert_eq!(contents(&edited, &cache, "a"), vec!["aaaaa", "ccccc"]);
+        assert_eq!(
+            contents(&edited.view(), &cache, "a"),
+            vec!["aaaaa", "ccccc"]
+        );
         assert!(is_tagged(&cache, "a", 0));
         assert!(!is_tagged(&cache, "a", 1));
     }
 
     #[test]
     fn resizing_a_part_does_not_disturb_neighbouring_parts() {
-        let original = text(&[("a", "hello world"), ("b", "xyz")]);
-        let mut cache = cache_for(&original);
+        let original = text_data(&[("a", "hello world"), ("b", "xyz")]);
+        let mut cache = cache_for(&original.view());
         tag(&mut cache, "a", 0);
         tag(&mut cache, "b", 0);
 
-        let grown = text(&[("a", "hello world again"), ("b", "xyz")]);
-        cache.make_valid(&grown, &chunker()).unwrap();
+        let grown = text_data(&[("a", "hello world again"), ("b", "xyz")]);
+        cache.make_valid(&grown.view(), &chunker()).unwrap();
         assert_eq!(
-            contents(&grown, &cache, "a"),
+            contents(&grown.view(), &cache, "a"),
             vec!["hello", " worl", "d aga", "in"]
         );
         assert!(is_tagged(&cache, "a", 0));
-        assert_eq!(contents(&grown, &cache, "b"), vec!["xyz"]);
+        assert_eq!(contents(&grown.view(), &cache, "b"), vec!["xyz"]);
         assert!(is_tagged(&cache, "b", 0));
 
-        let shrunk = text(&[("a", "hi"), ("b", "xyz")]);
-        cache.make_valid(&shrunk, &chunker()).unwrap();
-        assert_eq!(contents(&shrunk, &cache, "a"), vec!["hi"]);
-        assert_eq!(contents(&shrunk, &cache, "b"), vec!["xyz"]);
+        let shrunk = text_data(&[("a", "hi"), ("b", "xyz")]);
+        cache.make_valid(&shrunk.view(), &chunker()).unwrap();
+        assert_eq!(contents(&shrunk.view(), &cache, "a"), vec!["hi"]);
+        assert_eq!(contents(&shrunk.view(), &cache, "b"), vec!["xyz"]);
         assert!(is_tagged(&cache, "b", 0));
     }
 
     #[test]
     fn removed_part_is_dropped_and_remaining_parts_stay_correct() {
-        let original = text(&[("a", "hello"), ("b", "world!"), ("c", "xyz")]);
-        let mut cache = cache_for(&original);
+        let original = text_data(&[("a", "hello"), ("b", "world!"), ("c", "xyz")]);
+        let mut cache = cache_for(&original.view());
         tag(&mut cache, "c", 0);
 
-        let edited = text(&[("a", "hello"), ("c", "xyz")]);
-        cache.make_valid(&edited, &chunker()).unwrap();
+        let edited = text_data(&[("a", "hello"), ("c", "xyz")]);
+        cache.make_valid(&edited.view(), &chunker()).unwrap();
 
         assert!(!cache.parts.contains_key("b"));
-        assert_eq!(contents(&edited, &cache, "a"), vec!["hello"]);
-        assert_eq!(contents(&edited, &cache, "c"), vec!["xyz"]);
+        assert_eq!(contents(&edited.view(), &cache, "a"), vec!["hello"]);
+        assert_eq!(contents(&edited.view(), &cache, "c"), vec!["xyz"]);
         assert!(is_tagged(&cache, "c", 0));
     }
 }

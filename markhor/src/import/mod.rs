@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use markhor_core::{
-    library::{AccessLibraryError, Document, Folder, NewSource, PartData},
+    library::{AccessLibraryError, Document, Folder, NewSource},
     ocr::{OcrError, OcrInput, OcrModel, OcrOptions, OcrPage, media_type_from_url},
     permissions::Permission,
 };
@@ -190,7 +190,7 @@ async fn store_text(
             attachments.push(rel);
         }
         match mode {
-            PageMode::PartPerPage => parts.push(PartData::new(page.index.to_string(), markdown)),
+            PageMode::PartPerPage => parts.push((page.index.to_string(), markdown)),
             // The blank lines keep a page break from joining the blocks on either side of it.
             PageMode::Milestones => blocks.push(format!(
                 "<milestone unit=\"page\" n=\"{}\" />\n\n{}",
@@ -206,12 +206,12 @@ async fn store_text(
         }
     }
     if !blocks.is_empty() {
-        parts.push(PartData::new("", blocks.join("\n\n")));
+        parts.push(("".into(), blocks.join("\n\n")));
     }
 
     let text = doc.text_mut().await?;
-    for part in parts {
-        text.push_part(part);
+    for (id, content) in parts {
+        text.push_part(id, content);
     }
     doc.save().await?;
     Ok(())

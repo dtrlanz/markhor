@@ -13,7 +13,7 @@ use crate::{
 use super::cache::{self, ChunkData};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TextData {
+pub(crate) struct TextData {
     hash: OnceLock<HashValue>,
     parts: Vec<PartData>,
 }
@@ -62,17 +62,18 @@ impl TextData {
         &mut self.parts
     }
 
-    pub fn push_part(&mut self, part: PartData) {
+    pub fn push_part(&mut self, id: impl Into<String>, content: impl Into<String>) {
         // Ensure unique id
-        if self.parts.iter().any(|p| p.id == part.id) {
+        let id = id.into();
+        if self.parts.iter().any(|p| p.id == id) {
             // TODO: Handle duplicate part id error more robustly
-            warn!("Duplicate text part id '{}', skipping", part.id);
+            warn!("Duplicate text part id '{}', skipping", id);
             return;
         }
 
         // Text changed, so invalidate the hash
         self.hash = OnceLock::new();
-        self.parts.push(part);
+        self.parts.push(PartData::new(id, content));
     }
 
     pub(crate) fn import(&mut self, source_str: Option<&str>, keyword: Option<&str>) {
@@ -150,7 +151,7 @@ impl FromIterator<PartData> for TextData {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct PartData {
+pub(crate) struct PartData {
     id: String,
     content: String,
 }
@@ -240,7 +241,7 @@ impl<'a> Text<'a> {
         chunk_cache: &'a mut cache::ChunkCache,
         chunker: &Comp<dyn Chunker>,
     ) -> Result<Text<'a, &'a mut cache::ChunkCache>, ChunkerError> {
-        chunk_cache.make_valid(self.data, chunker)?;
+        chunk_cache.make_valid(&self, chunker)?;
         Ok(Text {
             data: self.data,
             chunks: chunk_cache,
@@ -342,7 +343,8 @@ impl ChunkRef<'_> {
 mod tests {
     use super::*;
     use crate::{
-        chunking::test_chunker::FixedSizeChunkerExtension, embedding::Embedding,
+        chunking::test_chunker::FixedSizeChunkerExtension,
+        embedding::Embedding,
         extension::{Id, TryIntoComp},
     };
 
