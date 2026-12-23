@@ -28,7 +28,7 @@ Changes since `1689b8d`, as of `adf5c90`.
 - **Storage:** `TextData` and `PartData` are `pub(crate)`. They are no longer part of the public API. `Text::parts()` returns `Part` views, not a slice.
 - **`Document::save()`** persists the new chunk cache and no longer writes the old `.chunks_*.yaml`.
 - **Call sites:** `markhor/src/import/mod.rs` builds parts as `(id, content)` tuples and uses `push_part`.
-- **`Document` field `cache` renamed to `doc_cache`.** The new chunk cache is the `cache` field.
+- **`Document` field `cache` changed to new cache.** The new chunk cache is the `cache` field.
 
 ## Extension IDs
 

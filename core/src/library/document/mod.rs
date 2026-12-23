@@ -38,7 +38,6 @@ pub struct Document {
     metadata: DocumentMetadata,
     metadata_hash: std::sync::OnceLock<HashValue>,
     cache: Cache,
-    doc_cache: DocCache,
 }
 
 /// Errors that can occur when chunking a document's text.
@@ -182,10 +181,6 @@ impl Document {
         Ok(self.text().await?.hash() ^ *md_hash)
     }
 
-    pub(crate) fn extension_cache(&self, extension: &str) -> Option<&ExtensionCache> {
-        self.doc_cache.extensions.get(extension)
-    }
-
     fn read_cache_file<T: DeserializeOwned>(
         &self,
         name: &str,
@@ -318,7 +313,6 @@ impl Document {
             metadata,
             metadata_hash: Default::default(),
             cache,
-            doc_cache: Default::default(),
         };
         let result = match written {
             Ok(()) => doc.finish_create().await,
@@ -372,7 +366,6 @@ impl Document {
             metadata,
             metadata_hash: Default::default(),
             cache,
-            doc_cache: Default::default(),
         };
         doc.load().await?;
         Ok(doc)
@@ -380,10 +373,6 @@ impl Document {
 
     #[instrument(skip(self), level = "debug", err)]
     async fn load(&mut self) -> Result<(), AccessLibraryError> {
-        // Attempt to load cache from cache file
-        let read_cache = self.read_cache_file(".cache.yaml");
-        let cache = tokio::spawn(async move { read_cache.await });
-
         let mut text_import = None;
 
         if self.metadata.metadata_location == MetadataLocation::MetadataFile
@@ -507,8 +496,6 @@ impl Document {
         text.import(text_import.as_deref(), self.metadata.doc_parts.as_deref());
         self.text = text.into();
 
-        self.doc_cache = cache.await.unwrap().ok().flatten().unwrap_or_default();
-
         Ok(())
     }
 
@@ -598,12 +585,7 @@ impl Document {
             }
         }
 
-        // Save cache to cache file
-        self.write_cache_file(".cache.yaml", &self.doc_cache)
-            .await?;
-
         self.cache.save().await?;
-
         Ok(())
     }
 
@@ -909,11 +891,6 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct DocCache {
-    extensions: HashMap<String, ExtensionCache>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub(crate) struct ExtensionCache {
     #[serde(default)]
@@ -968,41 +945,6 @@ mod tests {
         assert_eq!(
             doc.text().await.unwrap().export(&mut None).as_deref(),
             Some("foo")
-        );
-    }
-
-    #[tokio::test]
-    async fn extension_cache() {
-        let dir = TempTree::new(fs_tree! {
-            "doc.md" => "hello world",
-            ATTACHMENTS_DIR => {
-                "doc.md" => {
-                    ".cache.yaml" => r#"
-extensions:
-  foo:
-    data: 42"#,
-                },
-            },
-        })
-        .await
-        .unwrap();
-        let collection = Collection::open(&dir).await.unwrap();
-        let doc = Document::open(collection.clone(), &dir.join("doc.md"))
-            .await
-            .unwrap();
-
-        assert_eq!(doc.path(), "doc.md");
-        assert_eq!(doc.collection(), &collection);
-        assert_eq!(
-            doc.text().await.unwrap().export(&mut None).as_deref(),
-            Some("hello world")
-        );
-        assert_eq!(
-            doc.extension_cache("foo"),
-            Some(&ExtensionCache {
-                hash: None,
-                data: 42.into(),
-            })
         );
     }
 
@@ -1357,40 +1299,6 @@ extensions:
             metadata_content,
             format!("---\n{}---\nHello world", expected_metadata)
         );
-    }
-
-    #[tokio::test]
-    #[test_log::test]
-    async fn save_doc_cache() {
-        let dir = TempTree::new(fs_tree! {
-            "doc.md" => "hello world",
-        })
-        .await
-        .unwrap();
-        let collection = Collection::open(&dir).await.unwrap();
-        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
-            .await
-            .unwrap();
-
-        // Update cache
-        doc.doc_cache.extensions.insert(
-            "foo".to_string(),
-            ExtensionCache {
-                hash: Some(HashValue::from("hello world")),
-                data: 42.into(),
-            },
-        );
-
-        // Save
-        doc.save().await.unwrap();
-
-        // Check cache file
-        let cache_content =
-            fs::read_to_string(&dir.join(ATTACHMENTS_DIR).join("doc.md").join(".cache.yaml"))
-                .await
-                .unwrap();
-        let expected_cache = serde_yaml_ng::to_string(&doc.doc_cache).unwrap();
-        assert_eq!(cache_content, expected_cache);
     }
 
     #[tokio::test]
