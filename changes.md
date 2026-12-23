@@ -1,54 +1,66 @@
 # Document chunk cache and text views (`document-chunking`)
 
-Changes since `1689b8d`, as of `4b92c1b`. The branch is experimental. The new cache module and text views are not yet wired into the existing chunking path, which still uses `Document::chunker_cache`.
+Changes since `1689b8d`, as of `adf5c90`.
 
-## Added
+## Chunking API
 
-- **`Chunker::config_key()`** (required method). Returns a string that uniquely identifies a chunker's configuration. Implemented by the test chunker and the plaintext chunking extension. Breaking for any out-of-tree `Chunker` implementation.
-- **`extension::Id`**, a stable identifier for a component or extension, generic over its kind: `Id<dyn Chunker>`, `Id<dyn ChatModel>`, `Id<dyn EmbeddingModel>`, and `Id<dyn Extension>`. The default `Id` is the umbrella for components.
-  - `hashed_alias()` is filesystem-safe and includes a hash, so distinct ids are very unlikely to share one.
-  - `lossy_alias()` is readable and may collide, so callers must check before using it as a key.
-  - `kind()` returns `Option<ComponentKind>`, `None` for extensions.
-  - Conversions: `From<&Comp<T>>`, upcast `From<Id<T>> for Id`, and checked downcast `TryFrom<Id> for Id<T>`, which returns `TryFromIdError`.
-  - The `FingerprintKind` trait (exported) supplies each component kind's `COMPONENT_KIND` and `key()`.
-- **`library::document::cache` module.**
-  - `Cache` holds a per-chunker `ChunkCache` map for one document and stores it under `attachments/<document file name>/`. It exposes `chunks()`, `save()` and `save_and_free()`.
-  - Loading and saving are stubs (`todo!`). The cache directory is hard-wired, and the configurable-directory branch is `unimplemented!`.
-- **`cache::ChunkCache`**: flat, contiguous `Vec<ChunkData>` plus a per-part range index. `make_valid(text, chunker)` re-chunks only changed parts and keeps embeddings for chunks whose range and hash are unchanged. Chunks of removed parts are dropped. Unit tests cover edits, resizing and part removal.
-- **`ChunkData`**: range, hash and embeddings for one chunk.
-- **Text model in `document::text`:**
-  - `TextData` (owned; stored by `Document`) and `PartData` (owned id and content).
-  - `Text<'a, C = ()>` and `Part<'a, C = ()>` are borrowed views. `Text::view()` is `pub(super)`.
-  - Chunked forms: `Text<'a, &mut ChunkCache>` provides `chunks`, `part`, `parts` and `parts_mut`. `Part<'a, &[ChunkData]>` and `Part<'a, &mut [ChunkData]>` provide `chunks`, and the mutable form also provides `chunks_mut`. Chunks are returned as `ChunkRef`.
-  - `Text::with_chunks` is private. It validates the cache against the current text before building the view, so a chunked view can't exist for stale data.
-- `PartData::content_mut()`.
+- **`Chunker::config_key()`** (required method). It uniquely identifies a chunker's configuration. Breaking for out-of-tree `Chunker` implementations.
+- **Per-chunker cache** (`library::document::cache`):
+  - `Cache` holds one `ChunkCache` per chunker for a document, stored in `attachments/<document file name>/`.
+  - Files are `.<alias>.json`. The lossy alias is used unless another chunker already claims it, in which case the hashed alias is used.
+  - `Cache::chunks()` loads or creates a chunker's cache. `loaded_chunks()` is read-only and `pub(crate)`. `save()` and `save_and_free()` write JSON.
+  - A file whose recorded chunker does not match is left alone.
+- **`ChunkCache`** is a flat `Vec<ChunkData>` plus a per-part range index. `make_valid(text, chunker)` re-chunks only changed parts and keeps embeddings for unchanged chunks. Chunks of removed parts are dropped.
+- **`ChunkData`** (public, private fields) holds a byte range, a hash, and embeddings keyed by `Id<dyn EmbeddingModel>::hashed_alias()`. `range()` and `hash()` are `pub(crate)` accessors. `embedding`/`set_embedding` are `pub(crate)`.
+- **`Document::chunked_text(&mut self, chunker)`** validates or re-chunks the cache and returns `Text<'_, &mut ChunkCache>`. Errors: `ChunkDocumentError { Io, Chunker }`.
+- **`Document::loaded_text(&self, chunker_id)`** is read-only and `pub(crate)`. It returns `Text<'_, &ChunkCache>` or `GetChunkedTextError { CacheNotLoaded, CacheOutdated }`. Each read checks the text hash.
+- **`ChunkIdx`** is `(chunker_id: Id<dyn Chunker>, text_part_id, chunk_idx)`. It is the only type left in `document/chunks.rs`.
+- **Removed:** `Document::chunks`, `chunks_mut`, `chunk`, `chunk_mut`, `chunker_cache`, `chunker_cache_mut`, `load_chunker_cache`, the `chunker_cache` field, and the old `Chunks`/`Chunk`/`ChunkMut`/`GetChunkError`/`ChunkCache`/`ChunkData` types. Also `PartData::validate_cached_chunks` and the `.chunks_*.yaml` writes. Old `.chunks_*.yaml` files are no longer read or written.
 
-## Changed
+## Document and text model
 
-- `Document` stores `TextData`. `text()` returns a `Text<'_>` view by value, and `text_mut()` returns `&mut TextData`.
-- `Text::parts()` returns an iterator of `Part` views instead of a slice, so indexing such as `parts()[0]` is now `.next()`. Call sites in `markhor` (`import`, `chat`) are updated.
-- `Part` no longer derefs to `String`. Use `content()`. `TextData::parts_mut()` invalidates the text hash.
-- `Document` field `cache` (the extension cache) is renamed to `doc_cache`. A new `cache: Cache` field holds the chunk cache.
-- `library` re-exports `PartData` and `TextData`.
-- `ComponentType` is renamed `ComponentKind`, and `Comp::component_type()` is now `Comp::kind()`.
-- Chunk cache file names use `hashed_alias()`: `.chunks_<hashed alias>.yaml`.
+- **`Text` and `Part` views** (`document::text`):
+  - `Text<'a, C>` and `Part<'a, C>` are borrowed views. `Text::view()` is `pub(super)`.
+  - `Text<'_, &ChunkCache>` and `Text<'_, &mut ChunkCache>` provide `chunks()`, `part()`, and `parts()`. The mutable form also provides `parts_mut()`.
+  - `Part::chunk(idx)` returns `Option<ChunkRef>`. `ChunkRef::content()` slices the part's content by range.
+  - `Text::with_chunks` validates the cache before building a view, so chunked views cannot be stale.
+- **Mutable access:** `Document::text_mut()` returns `TextMut<'_>` with `push_part(id, content)` and `parts_mut()`. `PartMut` has `id()`, `content()`, and `content_mut()`. `TextMut::hash()` is also available.
+- **Storage:** `TextData` and `PartData` are `pub(crate)`. They are no longer part of the public API. `Text::parts()` returns `Part` views, not a slice.
+- **`Document::save()`** persists the new chunk cache and no longer writes the old `.chunks_*.yaml`.
+- **Call sites:** `markhor/src/import/mod.rs` builds parts as `(id, content)` tuples and uses `push_part`.
+- **`Document` field `cache` renamed to `doc_cache`.** The new chunk cache is the `cache` field.
 
-## Removed (superseded during the branch)
+## Extension IDs
 
-- `document::chunked` (`Chunked`, `ChunkedMut`, `ChunkedInner`, `chunked_text`). Chunked access now lives on `Text` and `Part`.
-- The per-part `HashMap` version of `ChunkCache` and its `validate` method, replaced by the flat `make_valid` layout.
+- **`extension::Id`**, generic over its kind (`Id<dyn Chunker>`, `Id<dyn ChatModel>`, `Id<dyn EmbeddingModel>`, `Id<dyn Extension>`):
+  - `hashed_alias()` is filesystem-safe and collision-resistant. `lossy_alias()` is readable and may collide.
+  - `kind()` returns `Option<ComponentKind>`.
+  - Conversions: `From<&Comp<T>>`, upcast to `Id`, and checked downcast `TryFrom<Id> for Id<T>` (error `TryFromIdError`).
+- **`ComponentType` renamed to `ComponentKind`.** `Comp::component_type()` is now `Comp::kind()`.
+- **`Id<dyn EmbeddingModel>`** replaces `metadata_id()` strings for embedder caches:
+  - `collection.rs` keys its `VectorStore` map by `Id<dyn EmbeddingModel>`.
+  - Chunk embeddings are keyed by `hashed_alias()`, which is filesystem-safe and stable. `Id` is not serializable, so this is the key form.
+- **`ChunkIdx.chunker_id`** is `Id<dyn Chunker>`, not a string.
+- **`embedding::test_utils::test_embedder_id()`** is a new helper.
+
+## Retriever and vector store
+
+- **`send_doc_vectors`** uses `chunked_text`. It iterates `parts_mut()` and `chunks_mut()`, reuses stored embeddings, and otherwise embeds and stores them. Errors: `InitRetrieverError::Chunk(ChunkDocumentError)`.
+- **`top_k`** calls `chunked_text` on the owned document before wrapping it in `Arc`, so results can be read through `loaded_text`. Errors: `RetrieveTopKError { Library, Chunk }`.
+- **`vector_store` tests** build `ChunkIdx` from a real chunker ID.
+- **Tests added:** `send_doc_vectors_reuses_stored_embeddings`, `loaded_text_*`, `chunked_text_*`, `save` and reload tests for the chunk cache, and `Part::chunk`/`mutating_part_content_via_text_mut_invalidates_hash`.
 
 ## Known gaps
 
-- The existing path (`Document::chunks`, `chunks_mut`, `chunk`, `chunk_mut`, `chunks.rs::Chunks`, `Part::validate_cached_chunks`) still uses `Document::chunker_cache`. It needs to move to the new cache module.
-- `TextData::part_data()` exists only for that existing path and can go once it has moved.
-- `Cache::chunks()` (disk load) and `Cache::save()` are `todo!`.
-- The chunked views are used only by tests, so they produce dead-code warnings until they're wired in.
-- Naming is not final: the `FingerprintKind` trait name and the per-kind uniqueness rules in the trait docs are still open.
+- Lazy text loading is still `unimplemented!`. `Document::open` loads eagerly, so this does not affect current paths.
+- `Id::hashed_alias()` recomputes its hash on every call. This is fine for now but could be cached.
+- Old `.chunks_*.yaml` files remain on disk and are ignored.
+- `cargo clippy -p markhor_core` has two pre-existing errors, unrelated to this branch: `cache/mod.rs` (`|| true` logic lint) and `permission.rs` (derive `Hash`).
+- The `FingerprintKind` trait name and the per-kind uniqueness rules are still open.
 
-## Commits
+## History
 
-| Commit | Summary |
+| Commits | Summary |
 |---|---|
 | `1689b8d` | Add `cache` module; rename `Document::cache` to `doc_cache` |
 | `183b4da` | Add `Chunker::config_id`; add `CompFingerprint` |
@@ -62,3 +74,10 @@ Changes since `1689b8d`, as of `4b92c1b`. The branch is experimental. The new ca
 | `ff2772e`, `219ab03`, `6f9bb08`, `2df7de3` | Add string aliases to extension fingerprints; replace fingerprint downcast types with generics; reduce `Identity` size; add fingerprints for extensions |
 | `b800e18` | Rename `Fingerprint` to `Id` |
 | `0c578c9`, `d3d7b73`, `4d3c658`, `2030784`, `02ff868`, `b87f5ab`, `4b92c1b` | Rename `ComponentType` to `ComponentKind`; tidy local names; rename type parameter to `T`; rename `config_id`/discriminant to `config_key`/`key`; rename aliases to `hashed_alias`/`lossy_alias`; rename error to `TryFromIdError`; fold `Identity` into `Id` |
+| `cdc885f` | Update changes.md |
+| `ff15e7a`, `9099b25`, `191b592`, `a2abfae` | Typed chunker IDs in the cache; per-chunker paths and aliases; persist chunk caches to disk; bind caches to chunker IDs |
+| `3744837`, `98a52e9`, `dd6bc2a`, `371159a`, `f3100d2`, `7af2f26` | Remove `TextData`/`PartData` from the API; mutable views; chunked text API; read-only chunk access; `ChunkIdx` uses chunker ID |
+| `e405164`, `46fa672`, `4185d04`, `8d24980` | Read-only loaded chunks; persist caches on save; retriever uses chunked text; top-k uses new API |
+| `355f62b` | Typed embedder IDs for caches |
+| `9fcd067` | Remove legacy document chunk API |
+| `adf5c90` | Make `ChunkData` public, keep members private |
