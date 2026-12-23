@@ -1,10 +1,11 @@
 # Document chunk cache and text views (`document-chunking`)
 
-Changes since `1689b8d`, as of `adf5c90`.
+Changes since `1689b8d`, as of `8098a00`.
 
 ## Chunking API
 
 - **`Chunker::config_key()`** (required method). It uniquely identifies a chunker's configuration. Breaking for out-of-tree `Chunker` implementations.
+- **`Chunker::chunk()`** returns `Vec<Range<usize>>` (byte ranges into the source text) instead of `Vec<ChunkData>`. The `chunking` module's `ChunkData` and `Chunk` types are removed. The `ChunkData` described below is the cache's type and is separate.
 - **Per-chunker cache** (`library::document::cache`):
   - `Cache` holds one `ChunkCache` per chunker for a document, stored in `attachments/<document file name>/`.
   - Files are `.<alias>.json`. The lossy alias is used unless another chunker already claims it, in which case the hashed alias is used.
@@ -16,6 +17,7 @@ Changes since `1689b8d`, as of `adf5c90`.
 - **`Document::loaded_text(&self, chunker_id)`** is read-only and `pub(crate)`. It returns `Text<'_, &ChunkCache>` or `GetChunkedTextError { CacheNotLoaded, CacheOutdated }`. Each read checks the text hash.
 - **`ChunkIdx`** is `(chunker_id: Id<dyn Chunker>, text_part_id, chunk_idx)`. It is the only type left in `document/chunks.rs`.
 - **Removed:** `Document::chunks`, `chunks_mut`, `chunk`, `chunk_mut`, `chunker_cache`, `chunker_cache_mut`, `load_chunker_cache`, the `chunker_cache` field, and the old `Chunks`/`Chunk`/`ChunkMut`/`GetChunkError`/`ChunkCache`/`ChunkData` types. Also `PartData::validate_cached_chunks` and the `.chunks_*.yaml` writes. Old `.chunks_*.yaml` files are no longer read or written.
+- **Removed:** the legacy `doc_cache` field, `Document::extension_cache()`, and the `.cache.yaml` read on load.
 
 ## Document and text model
 
@@ -62,6 +64,7 @@ Changes since `1689b8d`, as of `adf5c90`.
 
 | Commits | Summary |
 |---|---|
+| `255158c` | Simplify `Chunker` trait; return byte ranges; remove `ChunkData` and `Chunk` from `chunking` |
 | `1689b8d` | Add `cache` module; rename `Document::cache` to `doc_cache` |
 | `183b4da` | Add `Chunker::config_id`; add `CompFingerprint` |
 | `7cc6d56` | Outline cache loading and saving |
@@ -81,3 +84,5 @@ Changes since `1689b8d`, as of `adf5c90`.
 | `355f62b` | Typed embedder IDs for caches |
 | `9fcd067` | Remove legacy document chunk API |
 | `adf5c90` | Make `ChunkData` public, keep members private |
+| `625c5cf` | Update changes.md |
+| `8098a00` | Remove legacy document cache (`doc_cache`, `extension_cache`) |
