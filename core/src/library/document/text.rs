@@ -377,7 +377,7 @@ pub struct ChunkRef<'a> {
 
 impl ChunkRef<'_> {
     pub fn content(&self) -> &str {
-        &self.source[self.data.range.clone()]
+        &self.source[self.data.range().clone()]
     }
 }
 

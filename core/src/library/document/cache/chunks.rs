@@ -116,20 +116,28 @@ impl ChunkCache {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ChunkData {
-    pub(crate) range: Range<usize>,
-    pub(crate) hash: HashValue,
+pub struct ChunkData {
+    range: Range<usize>,
+    hash: HashValue,
     /// Embeddings keyed by the hashed alias of the embedding model.
     embeddings: HashMap<String, Embedding>,
 }
 
 impl ChunkData {
-    pub fn new(range: Range<usize>, hash: HashValue) -> Self {
+    fn new(range: Range<usize>, hash: HashValue) -> Self {
         Self {
             range,
             hash,
             embeddings: HashMap::new(),
         }
+    }
+
+    pub(crate) fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+
+    pub(crate) fn hash(&self) -> &HashValue {
+        &self.hash
     }
 
     pub(crate) fn embedding(&self, embedder_id: &Id<dyn EmbeddingModel>) -> Option<&Embedding> {

@@ -142,18 +142,18 @@ impl Retriever {
                             "Found embedding for chunk {:?} in doc {}, reusing",
                             idx, doc_path
                         );
-                        vectors.push((idx, chunk.hash, emb.clone()));
+                        vectors.push((idx, *chunk.hash(), emb.clone()));
                         continue;
                     }
                     trace!(
                         "Generating embedding for chunk {:?} in doc {}",
                         idx, doc_path
                     );
-                    let chunk_text = &content[chunk.range.clone()];
+                    let chunk_text = &content[chunk.range().clone()];
                     let mut embs = embedder.embed(&[chunk_text]).await?;
                     let emb = embs.pop().unwrap();
                     chunk.set_embedding(&embedder_id, emb.clone());
-                    vectors.push((idx, chunk.hash.clone(), emb));
+                    vectors.push((idx, chunk.hash().clone(), emb));
                 }
             }
             vectors
