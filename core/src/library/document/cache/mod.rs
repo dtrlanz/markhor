@@ -1,0 +1,254 @@
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    io,
+    path::{Path, PathBuf},
+};
+
+use tokio::fs;
+
+use crate::{
+    chunking::Chunker,
+    extension,
+    library::{ATTACHMENTS_DIR, Collection},
+};
+pub(crate) use chunks::{ChunkCache, ChunkData};
+
+mod chunks;
+
+fn chunk_cache_path(cache_dir: &Path, chunker_alias: &str) -> PathBuf {
+    cache_dir.join(format!(".{}.json", chunker_alias))
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Cache {
+    cache_dir: PathBuf,
+    chunks: HashMap<extension::Id<dyn Chunker>, (PathBuf, ChunkCache)>,
+}
+
+impl Cache {
+    pub async fn new(doc_path: &Path, collection: &Collection) -> Self {
+        let cache_dir = if !collection.is_persistent().await || true {
+            //     .../collection/doc.md
+            doc_path
+                // .../collection/attachments
+                .with_file_name(ATTACHMENTS_DIR)
+                // .../collection/attachments/doc.md
+                .join(doc_path.file_name().unwrap())
+        } else {
+            unimplemented!("Configurable cache directory not implemented yet")
+        };
+        Cache::with_cache_dir(cache_dir)
+    }
+
+    fn with_cache_dir(cache_dir: PathBuf) -> Self {
+        Self {
+            cache_dir,
+            chunks: HashMap::new(),
+        }
+    }
+
+    /// Returns the chunk cache for `chunker_id`, loading it from its file or
+    /// creating an empty one if no file exists yet. Uses the lossy alias for
+    /// the file name unless that name is taken by another chunker, either
+    /// loaded in this session or recorded in an existing file.
+    pub async fn chunks(
+        &mut self,
+        chunker_id: extension::Id<dyn Chunker>,
+    ) -> io::Result<&mut ChunkCache> {
+        let lossy_path = chunk_cache_path(&self.cache_dir, &chunker_id.lossy_alias());
+        let lossy_taken = self.chunks.values().any(|(path, _)| *path == lossy_path);
+
+        match self.chunks.entry(chunker_id) {
+            Entry::Occupied(entry) => Ok(&mut entry.into_mut().1),
+            Entry::Vacant(entry) => {
+                let chunker_id = entry.key();
+                let hashed_path = chunk_cache_path(&self.cache_dir, &chunker_id.hashed_alias());
+                let candidates = if lossy_taken {
+                    vec![hashed_path]
+                } else {
+                    vec![lossy_path, hashed_path]
+                };
+                for path in candidates {
+                    match fs::read(&path).await {
+                        Ok(bytes) => {
+                            let cache: ChunkCache = serde_json::from_slice(&bytes)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            if cache.is_for(chunker_id) {
+                                return Ok(&mut entry.insert((path, cache)).1);
+                            }
+                            // File belongs to another chunker; try the next candidate.
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            let cache = ChunkCache::new(chunker_id);
+                            return Ok(&mut entry.insert((path, cache)).1);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "no usable chunk cache file for chunker '{}'",
+                        entry.key().hashed_alias()
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// Returns the chunk cache for `chunker_id` if it is already loaded. Does not touch the disk.
+    pub(crate) fn loaded_chunks(
+        &self,
+        chunker_id: &extension::Id<dyn Chunker>,
+    ) -> Option<&ChunkCache> {
+        self.chunks.get(chunker_id).map(|(_, cache)| cache)
+    }
+
+    pub async fn save(&self) -> io::Result<()> {
+        if self.chunks.is_empty() {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.cache_dir).await?;
+        for (path, chunk_cache) in self.chunks.values() {
+            let bytes = serde_json::to_vec(chunk_cache).map_err(io::Error::other)?;
+            fs::write(path, bytes).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn save_and_free(mut self) -> Result<(), std::io::Error> {
+        self.save().await?;
+        self.chunks.clear();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        chunking::test_chunker::{FixedSizeChunker, FixedSizeChunkerExtension},
+        extension::{Comp, Extension, TryIntoComp},
+        library::document::text::{PartData, TextData},
+    };
+    use std::collections::HashSet;
+    use tempfile::tempdir;
+
+    /// Same name and configuration as `FixedSizeChunkerExtension`, but a different URI, so its
+    /// lossy alias collides with that chunker's while its hashed alias does not.
+    struct OtherUriChunkerExtension;
+
+    impl Extension for OtherUriChunkerExtension {
+        fn uri(&self) -> &str {
+            "markhor://test-other-fixed-size"
+        }
+
+        fn name(&self) -> &str {
+            "Fixed Size Chunker"
+        }
+
+        fn description(&self) -> &str {
+            "Fixed size chunker registered under a different URI"
+        }
+
+        fn chunkers(&self) -> Vec<Box<dyn Chunker>> {
+            vec![Box::new(FixedSizeChunker::new(5))]
+        }
+    }
+
+    fn chunker_id(extension: impl Extension + 'static) -> extension::Id<dyn Chunker> {
+        let comp: Comp<dyn Chunker> = TryIntoComp(extension).try_into().unwrap();
+        extension::Id::from(&comp)
+    }
+
+    fn fixed_size_comp() -> Comp<dyn Chunker> {
+        TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap()
+    }
+
+    fn json_path(dir: &Path, alias: &str) -> PathBuf {
+        dir.join(format!(".{alias}.json"))
+    }
+
+    fn read_chunk_cache(path: &Path) -> ChunkCache {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn save_writes_chunk_cache_under_lossy_alias() {
+        let dir = tempdir().unwrap();
+        let id = chunker_id(FixedSizeChunkerExtension::new(5));
+        let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
+
+        cache.chunks(id.clone()).await.unwrap();
+        cache.save().await.unwrap();
+
+        let saved = read_chunk_cache(&json_path(dir.path(), &id.lossy_alias()));
+        assert!(saved.is_for(&id));
+    }
+
+    #[tokio::test]
+    async fn reload_restores_validated_chunks() {
+        let dir = tempdir().unwrap();
+        let id = chunker_id(FixedSizeChunkerExtension::new(5));
+        let text_data: TextData = [PartData::new("a", "hello world")].into_iter().collect();
+        let chunker = fixed_size_comp();
+
+        let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
+        cache
+            .chunks(id.clone())
+            .await
+            .unwrap()
+            .make_valid(&text_data.view(), &chunker)
+            .unwrap();
+        cache.save().await.unwrap();
+
+        let mut reloaded = Cache::with_cache_dir(dir.path().to_path_buf());
+        let loaded = reloaded.chunks(id).await.unwrap();
+        assert!(loaded.is_valid(&text_data.view()));
+        assert_eq!(loaded.part("a").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn foreign_file_at_lossy_name_is_left_alone_and_hashed_name_used() {
+        let dir = tempdir().unwrap();
+        let id = chunker_id(FixedSizeChunkerExtension::new(5));
+        let other = chunker_id(OtherUriChunkerExtension);
+        let foreign = ChunkCache::new(&other);
+        std::fs::write(
+            json_path(dir.path(), &id.lossy_alias()),
+            serde_json::to_vec(&foreign).unwrap(),
+        )
+        .unwrap();
+
+        let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
+        cache.chunks(id.clone()).await.unwrap();
+        cache.save().await.unwrap();
+
+        let still_foreign = read_chunk_cache(&json_path(dir.path(), &id.lossy_alias()));
+        assert!(still_foreign.is_for(&other));
+        let ours = read_chunk_cache(&json_path(dir.path(), &id.hashed_alias()));
+        assert!(ours.is_for(&id));
+    }
+
+    #[tokio::test]
+    async fn same_lossy_alias_in_one_session_gets_distinct_files() {
+        let dir = tempdir().unwrap();
+        let a = chunker_id(FixedSizeChunkerExtension::new(5));
+        let b = chunker_id(OtherUriChunkerExtension);
+        assert_eq!(a.lossy_alias(), b.lossy_alias());
+        assert_ne!(a.hashed_alias(), b.hashed_alias());
+
+        let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
+        cache.chunks(a.clone()).await.unwrap();
+        cache.chunks(b.clone()).await.unwrap();
+        cache.save().await.unwrap();
+
+        let files: HashSet<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 2);
+    }
+}

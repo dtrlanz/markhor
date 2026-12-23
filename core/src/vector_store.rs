@@ -282,6 +282,16 @@ mod tests {
     use crate::embedding::test_utils::MockEmbedder;
 
     use super::*;
+    use crate::chunking::Chunker;
+    use crate::chunking::test_chunker::FixedSizeChunkerExtension;
+    use crate::extension::{Comp, Id, TryIntoComp};
+
+    fn test_chunker_id() -> Id<dyn Chunker> {
+        let comp: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        Id::from(&comp)
+    }
 
     #[tokio::test]
     async fn vector_store() {
@@ -309,14 +319,14 @@ mod tests {
             .map(|t| HashValue::from(t))
             .zip(embs1.into_iter())
             .enumerate()
-            .map(|(i, (hash, emb))| (ChunkIdx::new("test", "text1", i), hash, emb))
+            .map(|(i, (hash, emb))| (ChunkIdx::new(test_chunker_id(), "text1", i), hash, emb))
             .collect();
         let vec2 = text2
             .iter()
             .map(|t| HashValue::from(t))
             .zip(embs2.into_iter())
             .enumerate()
-            .map(|(i, (hash, emb))| (ChunkIdx::new("test", "text2", i), hash, emb))
+            .map(|(i, (hash, emb))| (ChunkIdx::new(test_chunker_id(), "text2", i), hash, emb))
             .collect();
 
         // Create channel and send documents
@@ -356,17 +366,29 @@ mod tests {
         let results = view.top_k(sample.clone(), 4).await;
         assert_eq!(results.len(), 4);
         assert_eq!(results[0].doc_hash, HashValue::from("doc1"));
-        assert_eq!(results[0].chunk_idx, ChunkIdx::new("test", "text1", 0));
+        assert_eq!(
+            results[0].chunk_idx,
+            ChunkIdx::new(test_chunker_id(), "text1", 0)
+        );
         assert!((results[0].similarity - 1.0).abs() < 1e-6); // Exact match
         assert_eq!(results[1].doc_hash, HashValue::from("doc1"));
-        assert_eq!(results[1].chunk_idx, ChunkIdx::new("test", "text1", 1));
+        assert_eq!(
+            results[1].chunk_idx,
+            ChunkIdx::new(test_chunker_id(), "text1", 1)
+        );
         assert!((results[1].similarity - 1.0).abs() > 0.1); // Similar but not exact
         assert!((results[1].similarity - 1.0).abs() < 0.2);
         assert_eq!(results[2].doc_hash, HashValue::from("doc2"));
-        assert_eq!(results[2].chunk_idx, ChunkIdx::new("test", "text2", 0));
+        assert_eq!(
+            results[2].chunk_idx,
+            ChunkIdx::new(test_chunker_id(), "text2", 0)
+        );
         assert!((results[2].similarity - 1.0).abs() < 0.6);
         assert_eq!(results[3].doc_hash, HashValue::from("doc2"));
-        assert_eq!(results[3].chunk_idx, ChunkIdx::new("test", "text2", 1));
+        assert_eq!(
+            results[3].chunk_idx,
+            ChunkIdx::new(test_chunker_id(), "text2", 1)
+        );
         assert!((results[3].similarity - 1.0).abs() < 0.6);
 
         assert_eq!(&results[0..1], &view.top_k(sample.clone(), 1).await);

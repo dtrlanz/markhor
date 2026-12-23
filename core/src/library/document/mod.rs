@@ -2,29 +2,30 @@ use mime::Mime;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     ffi::OsStr,
     path::{Path, PathBuf},
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
-use tracing::{debug, error, info, instrument, trace, warn};
+use tracing::{debug, info, instrument, trace, warn};
 use uuid::Uuid;
 
 use crate::{
     chunking::{Chunker, ChunkerError},
-    extension::Comp,
+    extension::{Comp, Id},
     library::{
         ATTACHMENTS_DIR, AccessLibraryError, Collection, HashValue, METADATA_EXTENSION, Tag,
+        document::{cache::Cache, text::TextData},
     },
     markdown::{ToMarkdown, WITH_MILESTONES},
     permissions::{Permission, Restricted, normalize, permission_by_name},
 };
 
+mod cache;
 pub mod chunks;
 pub mod text;
-use chunks::{Chunk, ChunkCache, ChunkIdx, ChunkMut, Chunks, GetChunkError};
-pub use text::{Part, Text};
+pub use text::{Part, Text, TextMut};
 
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -33,11 +34,29 @@ pub struct Document {
 
     /// Collection owning this document
     collection: Collection,
-    text: tokio::sync::OnceCell<Text>,
+    text: tokio::sync::OnceCell<TextData>,
     metadata: DocumentMetadata,
     metadata_hash: std::sync::OnceLock<HashValue>,
-    cache: DocCache,
-    chunker_cache: HashMap<String, HashMap<String, Vec<ChunkCache>>>,
+    cache: Cache,
+}
+
+/// Errors that can occur when chunking a document's text.
+#[derive(Debug, thiserror::Error)]
+pub enum ChunkDocumentError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Chunker(#[from] ChunkerError),
+}
+
+/// Errors that can occur when reading a document's already-chunked text.
+#[derive(Debug, thiserror::Error)]
+pub enum GetChunkedTextError {
+    #[error("cache for this chunker has not been loaded or initialized")]
+    CacheNotLoaded,
+    #[error("chunks are out of date with the document text")]
+    CacheOutdated,
 }
 
 /// Contents of the source file for [`Document::create`].
@@ -93,12 +112,50 @@ impl Document {
         std::iter::empty()
     }
 
-    pub async fn text(&self) -> Result<&Text, AccessLibraryError> {
-        Ok(self.text.get_or_init(|| async { unimplemented!() }).await)
+    pub async fn text(&self) -> Result<Text<'_>, AccessLibraryError> {
+        Ok(self
+            .text
+            .get_or_init(|| async { unimplemented!() })
+            .await
+            .view())
     }
 
-    pub async fn text_mut(&mut self) -> Result<&mut Text, AccessLibraryError> {
-        Ok(self.text.get_mut().unwrap())
+    pub async fn text_mut(&mut self) -> Result<TextMut<'_>, AccessLibraryError> {
+        Ok(self.text.get_mut().unwrap().view_mut())
+    }
+
+    /// Chunks the document text with `chunker` and returns the text with access to its chunks.
+    pub async fn chunked_text(
+        &mut self,
+        chunker: &Comp<dyn Chunker>,
+    ) -> Result<Text<'_, &mut cache::ChunkCache>, ChunkDocumentError> {
+        let text = self
+            .text
+            .get_or_init(|| async { unimplemented!() })
+            .await
+            .view();
+        let chunk_cache = self.cache.chunks(chunker.into()).await?;
+        Ok(text.with_chunks(chunk_cache, chunker)?)
+    }
+
+    /// Returns the text with read-only access to chunks previously created by [`Self::chunked_text`]
+    /// for `chunker`. Unlike `chunked_text`, this never chunks or loads anything.
+    pub(crate) fn loaded_text(
+        &self,
+        chunker: &Id<dyn Chunker>,
+    ) -> Result<Text<'_, &cache::ChunkCache>, GetChunkedTextError> {
+        // Chunks can only be loaded after the text, so unloaded text means unloaded chunks.
+        let text = self
+            .text
+            .get()
+            .ok_or(GetChunkedTextError::CacheNotLoaded)?
+            .view();
+        let chunk_cache = self
+            .cache
+            .loaded_chunks(chunker)
+            .ok_or(GetChunkedTextError::CacheNotLoaded)?;
+        text.with_loaded_chunks(chunk_cache)
+            .ok_or(GetChunkedTextError::CacheOutdated)
     }
 
     pub fn metadata(&self) -> &DocumentMetadata {
@@ -124,215 +181,6 @@ impl Document {
         Ok(self.text().await?.hash() ^ *md_hash)
     }
 
-    pub(crate) fn extension_cache(&self, extension: &str) -> Option<&ExtensionCache> {
-        self.cache.extensions.get(extension)
-    }
-
-    // It's not clear there's a use for this method, so keeping it private for now. It's analogous
-    // to `chunks_mut`, but it still takes `&mut self` because we may need to create/update chunks
-    // before iterating.
-    /// Returns an iterator over all chunks in the document for the given chunker.
-    async fn chunks(&mut self, chunker: &Comp<dyn Chunker>) -> Result<Chunks<'_>, ChunkerError> {
-        let chunker_id = chunker.metadata_id();
-        // Get reference to text with lifetime tied to `self.text` only, not to `self` as a whole
-        if let Err(e) = self.text().await {
-            error!(
-                "Failed to load text for document {:?} when trying to get chunks for chunker '{}': {}",
-                self.absolute_path, chunker_id, e
-            );
-            // Since chunks depend on the text, relevant methods should be refactored accordingly.
-            // That will make error handling trivial. Until then, let's just punt.
-            // Side note: The solution is probably not simply to move these methods into `text`,
-            // since they also depend on the chunk cache stored in `Document`. (We don't want to
-            // the logic around locating and loading cache files across two modules.) Instead,
-            // consider something like a struct `Chunked` that wraps access to `Text` alongside
-            // a reference to the data associated with a specific chunker.
-            todo!("Handle error when loading text for chunks");
-        }
-        let text = self.text.get().unwrap();
-
-        let text_hash = text.hash();
-        let chunker_cache_is_valid = self
-            .cache
-            .extensions
-            .get(&chunker_id)
-            .map(|ext_cache| ext_cache.hash == Some(text_hash))
-            .unwrap_or(false);
-
-        let read_cache = self.read_cache_file(format!(".chunks_{}.yaml", chunker_id).as_str());
-        let chunker_cache =
-            Self::load_chunker_cache(&mut self.chunker_cache, &chunker_id, read_cache, |e| {
-                warn!(
-                    "Failed to load chunk cache for chunker '{}': {}, creating new cache",
-                    chunker.metadata_id(),
-                    e
-                );
-                Ok(HashMap::new())
-            })
-            .await
-            .unwrap();
-
-        if !chunker_cache_is_valid {
-            // Delete cache for any text parts that no longer exist
-            let text_part_ids: Vec<_> = text.parts().iter().map(|p| p.id()).collect();
-            chunker_cache.retain(|text_id, _| text_part_ids.contains(&text_id.as_str()));
-
-            // Re-chunk existing text parts
-            for part in text.parts() {
-                let cached_chunks = chunker_cache.entry(part.id().into()).or_default();
-                part.validate_cached_chunks(chunker, cached_chunks)?;
-            }
-
-            // Update extension cache hash, indicating extension cache overall is now valid
-            self.cache
-                .extensions
-                .entry(chunker.metadata_id())
-                .or_default()
-                .hash = Some(text_hash);
-        }
-
-        Ok(Chunks {
-            chunker_id: chunker.metadata_id(),
-            text_parts: text.parts(),
-            data: chunker_cache,
-            chunk_idx: 0,
-        })
-    }
-
-    /// Returns a mutable iterator over all chunks in the document for the given chunker.
-    #[instrument(skip(self, chunker))]
-    pub async fn chunks_mut(
-        &mut self,
-        chunker: &Comp<dyn Chunker>,
-    ) -> Result<impl Iterator<Item = ChunkMut<'_>>, ChunkerError> {
-        // Ensure chunk cache is valid
-        let chunker_id = chunker.metadata_id();
-        self.chunks(chunker).await?;
-
-        // Get reference to text parts with lifetime tied to `self.text` only, not to `self` as a whole
-        if let Err(e) = self.text().await {
-            error!(
-                "Failed to load text for document {:?} when trying to get mutable chunks for chunker '{}': {}",
-                self.absolute_path, chunker_id, e
-            );
-            // Same issue and solution as in `chunks()`
-            todo!("Handle error when loading text for chunks");
-        }
-        let text_parts = self.text.get().unwrap().parts();
-
-        let with_text_part = self
-            .chunker_cache
-            .get_mut(&chunker_id)
-            .unwrap()
-            .iter_mut()
-            .map(|(text_id, chunks)| {
-                let part = text_parts.iter().find(|p| p.id() == text_id).unwrap();
-                (text_id, part.as_str(), chunks)
-            });
-        let chunk_parts = with_text_part.flat_map(|(text_id, text, chunks)| {
-            chunks
-                .iter_mut()
-                .enumerate()
-                .map(move |(idx, chunk_cache)| (text_id, text, chunk_cache, idx))
-        });
-
-        let chunks = chunk_parts.map(|(text_id, text, chunk_cache, idx)| ChunkMut {
-            text,
-            data: chunk_cache,
-            idx: ChunkIdx {
-                chunker_id: chunker.metadata_id().to_string(),
-                text_part_id: text_id.clone(),
-                chunk_idx: idx,
-            },
-        });
-
-        Ok(chunks)
-    }
-
-    #[instrument(skip(self), fields(doc_path = %self.path().display()), level = "trace", err)]
-    pub(crate) fn chunk(&self, idx: ChunkIdx) -> Result<Chunk<'_>, GetChunkError> {
-        let text_part = self
-            .text
-            .get()
-            .ok_or_else(|| {
-                // TODO: come up with a more elegant solution here
-                // It might be cleaner if this was a method of `Text` instead of `Document`.
-                // Not a big deal for now because the method is not public.
-                error!(
-                    "Text not loaded for document {:?} when trying to get chunk",
-                    self.absolute_path
-                );
-                GetChunkError::NoSuchTextPart(idx.text_part_id.clone())
-            })?
-            .parts()
-            .iter()
-            .find(|p| p.id() == &idx.text_part_id)
-            .ok_or_else(|| GetChunkError::NoSuchTextPart(idx.text_part_id.clone()))?;
-        self.chunker_cache
-            .get(&idx.chunker_id)
-            .ok_or_else(|| GetChunkError::CacheNotLoaded(idx.chunker_id.clone()))?
-            .get(&idx.text_part_id)
-            .ok_or_else(|| {
-                GetChunkError::TextPartNotChunked(idx.chunker_id.clone(), idx.text_part_id.clone())
-            })?
-            .get(idx.chunk_idx)
-            .ok_or_else(|| {
-                GetChunkError::ChunkIdxOutOfBounds(
-                    idx.chunker_id.clone(),
-                    idx.text_part_id.clone(),
-                    idx.chunk_idx,
-                )
-            })
-            .and_then(|chunk_cache| {
-                Ok(Chunk {
-                    text: text_part.as_str(),
-                    data: chunk_cache,
-                    idx,
-                })
-            })
-    }
-
-    #[instrument(skip(self), fields(doc_path = %self.path().display()), level = "trace", err)]
-    pub(crate) fn chunk_mut(&mut self, idx: ChunkIdx) -> Result<ChunkMut<'_>, GetChunkError> {
-        let text_part = self
-            .text
-            .get()
-            .ok_or_else(|| {
-                // TODO: see above
-                error!(
-                    "Text not loaded for document {:?} when trying to get chunk",
-                    self.absolute_path
-                );
-                GetChunkError::NoSuchTextPart(idx.text_part_id.clone())
-            })?
-            .parts()
-            .iter()
-            .find(|p| p.id() == &idx.text_part_id)
-            .ok_or_else(|| GetChunkError::NoSuchTextPart(idx.text_part_id.clone()))?;
-        self.chunker_cache
-            .get_mut(&idx.chunker_id)
-            .ok_or_else(|| GetChunkError::CacheNotLoaded(idx.chunker_id.clone()))?
-            .get_mut(&idx.text_part_id)
-            .ok_or_else(|| {
-                GetChunkError::TextPartNotChunked(idx.chunker_id.clone(), idx.text_part_id.clone())
-            })?
-            .get_mut(idx.chunk_idx)
-            .ok_or_else(|| {
-                GetChunkError::ChunkIdxOutOfBounds(
-                    idx.chunker_id.clone(),
-                    idx.text_part_id.clone(),
-                    idx.chunk_idx,
-                )
-            })
-            .and_then(|chunk_cache| {
-                Ok(ChunkMut {
-                    text: text_part.as_str(),
-                    data: chunk_cache,
-                    idx,
-                })
-            })
-    }
-
     fn read_cache_file<T: DeserializeOwned>(
         &self,
         name: &str,
@@ -353,70 +201,6 @@ impl Document {
                     warn!("Failed to read cache file: {:?}", cache_path.file_name());
                     Err(e.into())
                 }
-            }
-        }
-    }
-
-    async fn chunker_cache(
-        &self,
-        chunker_id: &str,
-    ) -> Result<&HashMap<String, Vec<ChunkCache>>, AccessLibraryError> {
-        if self.chunker_cache.contains_key(chunker_id) {
-            return Ok(self.chunker_cache.get(chunker_id).unwrap());
-        }
-        let read_cache = self.read_cache_file(format!(".chunks_{}.yaml", chunker_id).as_str());
-        let _chunker_cache =
-            Self::load_chunker_cache(&mut HashMap::new(), &chunker_id, read_cache, |e| Err(e))
-                .await?;
-        // May just remove the method instead of implementing this. It's not clear lazy loading
-        // through a shared reference is even useful. The method `chunk()` couldn't call it
-        // regardless because it's not `async`. It seems more straightforward simply to load
-        // the cache once through a mutable reference before accessing chunks.
-        unimplemented!(
-            "Lazy loading of chunk cache not implemented; would need interior mutability"
-        );
-    }
-
-    #[instrument(skip(self), level = "debug", err)]
-    pub(crate) async fn chunker_cache_mut(
-        &mut self,
-        chunker_id: &str,
-    ) -> Result<&mut HashMap<String, Vec<ChunkCache>>, AccessLibraryError> {
-        let read_cache = self.read_cache_file(format!(".chunks_{}.yaml", chunker_id).as_str());
-        Self::load_chunker_cache(&mut self.chunker_cache, &chunker_id, read_cache, |e| Err(e)).await
-    }
-
-    #[instrument(skip(chunker_cache, read_cache, handle_err), level = "debug", err)]
-    async fn load_chunker_cache<
-        'a,
-        F: FnOnce(
-                AccessLibraryError,
-            ) -> Result<HashMap<String, Vec<ChunkCache>>, AccessLibraryError>
-            + Sized,
-    >(
-        chunker_cache: &'a mut HashMap<String, HashMap<String, Vec<ChunkCache>>>,
-        chunker_id: &str,
-        read_cache: impl Future<
-            Output = Result<Option<HashMap<String, Vec<ChunkCache>>>, AccessLibraryError>,
-        >,
-        handle_err: F,
-    ) -> Result<&'a mut HashMap<String, Vec<ChunkCache>>, AccessLibraryError> {
-        match chunker_cache.entry(chunker_id.to_string()) {
-            Entry::Occupied(occupied) => Ok(occupied.into_mut()),
-            Entry::Vacant(vacant) => {
-                let chunker_cache = read_cache
-                    .await
-                    .map(|opt| {
-                        opt.unwrap_or_else(|| {
-                            debug!(
-                                "Cache not found for chunker '{}', creating new cache",
-                                chunker_id
-                            );
-                            HashMap::new()
-                        })
-                    })
-                    .or_else(handle_err)?;
-                Ok(vacant.insert(chunker_cache))
             }
         }
     }
@@ -520,14 +304,15 @@ impl Document {
         let written = source.write_to(&mut file).await;
         drop(file);
 
+        let cache = Cache::new(&absolute_path, &collection).await;
+
         let mut doc = Self {
             absolute_path,
             collection,
-            text: Text::new().into(),
+            text: TextData::new().into(),
             metadata,
             metadata_hash: Default::default(),
-            cache: Default::default(),
-            chunker_cache: Default::default(),
+            cache,
         };
         let result = match written {
             Ok(()) => doc.finish_create().await,
@@ -547,7 +332,7 @@ impl Document {
         if self.metadata.source_is_text() {
             let content = fs::read_to_string(&self.absolute_path).await?;
             if !content.is_empty() {
-                self.text_mut().await?.import(Some(&content), None);
+                self.text.get_mut().unwrap().import(Some(&content), None);
             }
         }
         self.save().await
@@ -572,14 +357,15 @@ impl Document {
 
         let metadata =
             DocumentMetadata::from_path(&absolute_path, collection.default_permissions());
+        let cache = Cache::new(&absolute_path, &collection).await;
+
         let mut doc = Document {
             absolute_path,
             collection,
             text: Default::default(),
             metadata,
             metadata_hash: Default::default(),
-            cache: Default::default(),
-            chunker_cache: Default::default(),
+            cache,
         };
         doc.load().await?;
         Ok(doc)
@@ -587,10 +373,6 @@ impl Document {
 
     #[instrument(skip(self), level = "debug", err)]
     async fn load(&mut self) -> Result<(), AccessLibraryError> {
-        // Attempt to load cache from cache file
-        let read_cache = self.read_cache_file(".cache.yaml");
-        let cache = tokio::spawn(async move { read_cache.await });
-
         let mut text_import = None;
 
         if self.metadata.metadata_location == MetadataLocation::MetadataFile
@@ -710,11 +492,9 @@ impl Document {
         // However, the current implementation still loads the text content and some of the cache
         // immediately, so we're getting the worst of both worlds.
         // TODO: Be lazy
-        let mut text = Text::new();
+        let mut text = TextData::new();
         text.import(text_import.as_deref(), self.metadata.doc_parts.as_deref());
         self.text = text.into();
-
-        self.cache = cache.await.unwrap().ok().flatten().unwrap_or_default();
 
         Ok(())
     }
@@ -805,15 +585,7 @@ impl Document {
             }
         }
 
-        // Save cache to cache file
-        self.write_cache_file(".cache.yaml", &self.cache).await?;
-
-        // Save chunk cache to chunk cache file for each chunker
-        for (chunker_id, chunk_cache) in &self.chunker_cache {
-            self.write_cache_file(format!(".chunks_{}.yaml", chunker_id).as_str(), chunk_cache)
-                .await?;
-        }
-
+        self.cache.save().await?;
         Ok(())
     }
 
@@ -1119,11 +891,6 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct DocCache {
-    extensions: HashMap<String, ExtensionCache>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub(crate) struct ExtensionCache {
     #[serde(default)]
@@ -1138,7 +905,7 @@ pub(crate) struct ExtensionCache {
 mod tests {
     use super::*;
     use crate::extension::TryIntoComp;
-    use crate::library::document::text::Part;
+    use crate::library::document::text::PartData;
     use crate::library::fs_test_utils::{TempTree, fs_tree};
     use crate::permissions::ON_DEVICE;
     use crate::{chunking::test_chunker::FixedSizeChunkerExtension, embedding::Embedding};
@@ -1182,41 +949,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extension_cache() {
-        let dir = TempTree::new(fs_tree! {
-            "doc.md" => "hello world",
-            ATTACHMENTS_DIR => {
-                "doc.md" => {
-                    ".cache.yaml" => r#"
-extensions:
-  foo:
-    data: 42"#,
-                },
-            },
-        })
-        .await
-        .unwrap();
-        let collection = Collection::open(&dir).await.unwrap();
-        let doc = Document::open(collection.clone(), &dir.join("doc.md"))
-            .await
-            .unwrap();
-
-        assert_eq!(doc.path(), "doc.md");
-        assert_eq!(doc.collection(), &collection);
-        assert_eq!(
-            doc.text().await.unwrap().export(&mut None).as_deref(),
-            Some("hello world")
-        );
-        assert_eq!(
-            doc.extension_cache("foo"),
-            Some(&ExtensionCache {
-                hash: None,
-                data: 42.into(),
-            })
-        );
-    }
-
-    #[tokio::test]
     async fn iter_chunks() {
         let dir = TempTree::new(fs_tree! {
             "doc.md" => "hello world",
@@ -1233,26 +965,206 @@ extensions:
             Some("hello world")
         );
 
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        {
+            let mut text = doc.chunked_text(&chunker).await.unwrap();
+            let chunk_texts: Vec<String> = text
+                .chunks()
+                .map(|chunk| chunk.content().to_string())
+                .collect();
+            assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
+
+            let embedder_id = crate::embedding::test_utils::test_embedder_id();
+            let mut n = 0;
+            for mut part in text.parts_mut() {
+                for chunk in part.chunks_mut() {
+                    assert!(chunk.embedding(&embedder_id).is_none());
+                    chunk.set_embedding(&embedder_id, Embedding::from(vec![n as f32]));
+                    n += 1;
+                }
+            }
+        }
+        doc.save().await.unwrap();
+
+        // Embeddings must survive a reload from disk
+        let mut reopened = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let mut text = reopened.chunked_text(&chunker).await.unwrap();
+        let embedder_id = crate::embedding::test_utils::test_embedder_id();
+        let embeddings: Vec<_> = text
+            .parts_mut()
+            .flat_map(|mut part| {
+                part.chunks_mut()
+                    .iter()
+                    .map(|chunk| chunk.embedding(&embedder_id).cloned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            embeddings,
+            vec![
+                Some(Embedding::from(vec![0.0])),
+                Some(Embedding::from(vec![1.0])),
+                Some(Embedding::from(vec![2.0])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_text_exposes_chunks_of_text() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
         let chunker = TryIntoComp(FixedSizeChunkerExtension::new(5))
             .try_into()
             .unwrap();
-        let mut chunks: Vec<_> = doc.chunks_mut(&chunker).await.unwrap().collect();
 
-        let chunk_texts: Vec<&str> = chunks.iter().map(|chunk| chunk.text()).collect();
+        let text = doc.chunked_text(&chunker).await.unwrap();
+        let chunk_texts: Vec<String> = text.chunks().map(|c| c.content().to_string()).collect();
         assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
 
-        for (n, chunk) in chunks.iter_mut().enumerate() {
-            assert!(chunk.embedding("embedder").is_none());
-            chunk
-                .embedding_entry(String::from("embedder"))
-                .or_insert(Embedding::from(vec![n as f32]));
-        }
+        // Repeated calls with the same chunker return the same chunks
+        let text = doc.chunked_text(&chunker).await.unwrap();
+        let chunk_texts: Vec<String> = text.chunks().map(|c| c.content().to_string()).collect();
+        assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
+    }
 
-        let chunks: Vec<_> = doc.chunks(&chunker).await.unwrap().collect();
-        for (n, chunk) in chunks.iter().enumerate() {
-            let embedding = chunk.embedding("embedder").unwrap();
-            assert_eq!(embedding.as_ref(), &[n as f32]);
-        }
+    #[tokio::test]
+    async fn loaded_text_exposes_chunks_after_chunked_text() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let id = crate::extension::Id::<dyn Chunker>::from(&chunker);
+        doc.chunked_text(&chunker).await.unwrap();
+
+        let text = doc.loaded_text(&id).unwrap();
+        let chunk_texts: Vec<String> = text.chunks().map(|c| c.content().to_string()).collect();
+        assert_eq!(chunk_texts, vec!["hello", " worl", "d"]);
+    }
+
+    #[tokio::test]
+    async fn loaded_text_reports_chunker_not_loaded() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let other: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(3))
+            .try_into()
+            .unwrap();
+        let id = crate::extension::Id::<dyn Chunker>::from(&chunker);
+        let other_id = crate::extension::Id::<dyn Chunker>::from(&other);
+
+        assert!(matches!(
+            doc.loaded_text(&id),
+            Err(GetChunkedTextError::CacheNotLoaded)
+        ));
+
+        // Chunks loaded for one chunker do not make another chunker's chunks available
+        doc.chunked_text(&other).await.unwrap();
+        assert!(matches!(
+            doc.loaded_text(&id),
+            Err(GetChunkedTextError::CacheNotLoaded)
+        ));
+        assert!(doc.loaded_text(&other_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn loaded_text_reports_cache_outdated_after_text_change() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let id = crate::extension::Id::<dyn Chunker>::from(&chunker);
+        doc.chunked_text(&chunker).await.unwrap();
+
+        doc.text_mut().await.unwrap().push_part("extra", " more");
+
+        assert!(matches!(
+            doc.loaded_text(&id),
+            Err(GetChunkedTextError::CacheOutdated)
+        ));
+    }
+
+    #[tokio::test]
+    async fn chunked_text_reports_chunker_failure() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+        // Chunk size 0 makes the test chunker fail
+        let chunker = TryIntoComp(FixedSizeChunkerExtension::new(0))
+            .try_into()
+            .unwrap();
+
+        let result = doc.chunked_text(&chunker).await;
+        assert!(matches!(
+            result,
+            Err(ChunkDocumentError::Chunker(ChunkerError::Configuration(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn chunked_text_reports_unreadable_chunk_cache() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        // Corrupt the chunk cache file that the chunker would load from
+        let cache_dir = dir.join(ATTACHMENTS_DIR).join("doc.md");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let alias = crate::extension::Id::<dyn Chunker>::from(&chunker).lossy_alias();
+        std::fs::write(cache_dir.join(format!(".{alias}.json")), "not json").unwrap();
+
+        let collection = Collection::open(&dir).await.unwrap();
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+            .await
+            .unwrap();
+
+        let result = doc.chunked_text(&chunker).await;
+        assert!(matches!(result, Err(ChunkDocumentError::Io(_))));
     }
 
     #[tokio::test]
@@ -1267,11 +1179,11 @@ extensions:
             .await
             .unwrap();
         let initial_doc_hash = doc.doc_hash().await.unwrap();
-        let text = doc.text_mut().await.unwrap();
+        let mut text = doc.text_mut().await.unwrap();
         let initial_text_hash = text.hash();
 
         // Update text and check that hashes change
-        text.parts_mut()[0].push_str("!");
+        text.parts_mut().next().unwrap().content_mut().push_str("!");
         let updated_text_hash = text.hash();
         let updated_doc_hash = doc.doc_hash().await.unwrap();
 
@@ -1295,8 +1207,8 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::SourceFile;
         // Set text
-        doc.text_mut()
-            .await
+        doc.text
+            .get_mut()
             .unwrap()
             .import(Some("Hello world"), None);
 
@@ -1328,8 +1240,8 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::MetadataFile;
         // Set text
-        doc.text_mut()
-            .await
+        doc.text
+            .get_mut()
             .unwrap()
             .import(Some("Hello world"), None);
 
@@ -1365,8 +1277,8 @@ extensions:
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::MetadataFile;
         // Set text
-        doc.text_mut()
-            .await
+        doc.text
+            .get_mut()
             .unwrap()
             .import(Some("Hello world"), None);
 
@@ -1391,40 +1303,6 @@ extensions:
 
     #[tokio::test]
     #[test_log::test]
-    async fn save_doc_cache() {
-        let dir = TempTree::new(fs_tree! {
-            "doc.md" => "hello world",
-        })
-        .await
-        .unwrap();
-        let collection = Collection::open(&dir).await.unwrap();
-        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
-            .await
-            .unwrap();
-
-        // Update cache
-        doc.cache.extensions.insert(
-            "foo".to_string(),
-            ExtensionCache {
-                hash: Some(HashValue::from("hello world")),
-                data: 42.into(),
-            },
-        );
-
-        // Save
-        doc.save().await.unwrap();
-
-        // Check cache file
-        let cache_content =
-            fs::read_to_string(&dir.join(ATTACHMENTS_DIR).join("doc.md").join(".cache.yaml"))
-                .await
-                .unwrap();
-        let expected_cache = serde_yaml_ng::to_string(&doc.cache).unwrap();
-        assert_eq!(cache_content, expected_cache);
-    }
-
-    #[tokio::test]
-    #[test_log::test]
     async fn save_chunk_cache() {
         let dir = TempTree::new(fs_tree! {
             "doc.md" => "hello world",
@@ -1436,49 +1314,22 @@ extensions:
             .await
             .unwrap();
 
-        // Create chunk cache for a chunker
-        let chunker_id = "test_chunker".to_string();
-        let text_part_id = String::new();
-        doc.chunker_cache.insert(
-            chunker_id.clone(),
-            HashMap::from([(
-                text_part_id.clone(),
-                vec![
-                    ChunkCache {
-                        chunk: crate::chunking::ChunkData {
-                            text_range: 0..5,
-                            heading_path: None,
-                            token_count: None,
-                        },
-                        hash: HashValue::from("hello"),
-                        embeddings: HashMap::new(),
-                    },
-                    ChunkCache {
-                        chunk: crate::chunking::ChunkData {
-                            text_range: 5..11,
-                            heading_path: None,
-                            token_count: None,
-                        },
-                        hash: HashValue::from(" world"),
-                        embeddings: HashMap::new(),
-                    },
-                ],
-            )]),
-        );
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let id = Id::<dyn Chunker>::from(&chunker);
+        doc.chunked_text(&chunker).await.unwrap();
 
-        // Save
         doc.save().await.unwrap();
 
-        // Check chunk cache file
-        let cache_content = fs::read_to_string(
-            &dir.join(ATTACHMENTS_DIR)
-                .join("doc.md")
-                .join(format!(".chunks_{}.yaml", chunker_id)),
+        let attachments = dir.join(ATTACHMENTS_DIR).join("doc.md");
+        let saved: cache::ChunkCache = serde_json::from_slice(
+            &fs::read(attachments.join(format!(".{}.json", id.lossy_alias())))
+                .await
+                .unwrap(),
         )
-        .await
         .unwrap();
-        let expected_cache = serde_yaml_ng::to_string(&doc.chunker_cache.get(&chunker_id)).unwrap();
-        assert_eq!(cache_content, expected_cache);
+        assert!(saved.is_for(&id));
     }
 
     #[tokio::test]
@@ -1500,9 +1351,12 @@ extensions:
         // Set metadata to have multiple text parts
         doc.metadata.doc_parts = Some("not-none".to_string());
         // Set text parts
-        let text: Text = vec![Part::new("part1", "Hello"), Part::new("part2", "world")]
-            .into_iter()
-            .collect();
+        let text: TextData = vec![
+            PartData::new("part1", "Hello"),
+            PartData::new("part2", "world"),
+        ]
+        .into_iter()
+        .collect();
         doc.text = text.into();
 
         // Save
@@ -1859,8 +1713,8 @@ extensions:
         )
         .await
         .unwrap();
-        doc.text_mut()
-            .await
+        doc.text
+            .get_mut()
             .unwrap()
             .import(Some("Hello world"), None);
         doc.save().await.unwrap();
@@ -2146,7 +2000,7 @@ extensions:
         assert_eq!(doc.metadata.metadata_location, MetadataLocation::None);
 
         doc.metadata.required_permissions = Vec::new();
-        doc.text_mut().await.unwrap().import(Some("changed"), None);
+        doc.text.get_mut().unwrap().import(Some("changed"), None);
         let err = doc.save().await.unwrap_err();
         assert!(
             matches!(

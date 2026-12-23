@@ -16,6 +16,7 @@ use thiserror::Error;
 pub use collection::Collection;
 pub(crate) use document::chunks::ChunkIdx;
 pub use document::{
+    ChunkDocumentError,
     Document,
     DocumentMetadata,
     // TextLocation,
@@ -23,7 +24,6 @@ pub use document::{
     NewSource,
     Part,
     Text,
-    chunks::{Chunk, ChunkMut},
 };
 pub use folder::{Folder, ReadEntry};
 pub use retriever::Retriever;

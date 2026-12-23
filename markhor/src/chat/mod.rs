@@ -105,7 +105,6 @@ impl Simple {
             .await
             .map_err(AccessDocumentError::from)?
             .parts()
-            .iter()
             .map(|part| part.content())
             .collect::<Vec<_>>()
             .join("\n\n");

@@ -10,10 +10,12 @@ use tracing::{debug, instrument, trace};
 use uuid::Uuid;
 
 use crate::{
-    chunking::{Chunker, ChunkerError},
+    chunking::Chunker,
     embedding::{Embedding, EmbeddingError, EmbeddingModel},
-    extension::Comp,
-    library::{AccessLibraryError, ChunkIdx, Collection, Document, HashValue, Scope},
+    extension::{Comp, Id},
+    library::{
+        AccessLibraryError, ChunkDocumentError, ChunkIdx, Collection, Document, HashValue, Scope,
+    },
     vector_store::{DocVersionId, VectorView},
 };
 
@@ -125,30 +127,37 @@ impl Retriever {
         let embedder = &utils.1;
 
         let id = DocVersionId::from_document(&doc).await?;
-        let chunks = doc.chunks_mut(chunker).await?;
-        let mut vectors = Vec::new();
-        for mut chunk in chunks {
-            if let Some(emb) = chunk.embedding(&embedder.metadata_id()) {
-                trace!(
-                    "Found embedding for chunk {:?} in doc {}, reusing",
-                    chunk.chunk_idx(),
-                    doc_path
-                );
-                vectors.push((chunk.chunk_idx().clone(), *chunk.hash(), emb.clone()));
-                continue;
+        let embedder_id = Id::<dyn EmbeddingModel>::from(embedder);
+        let chunker_id = Id::<dyn Chunker>::from(chunker);
+        let vectors = {
+            let mut text = doc.chunked_text(chunker).await?;
+            let mut vectors = Vec::new();
+            for mut part in text.parts_mut() {
+                let content = part.content();
+                let part_id = part.id();
+                for (chunk_idx, chunk) in part.chunks_mut().iter_mut().enumerate() {
+                    let idx = ChunkIdx::new(chunker_id.clone(), part_id, chunk_idx);
+                    if let Some(emb) = chunk.embedding(&embedder_id) {
+                        trace!(
+                            "Found embedding for chunk {:?} in doc {}, reusing",
+                            idx, doc_path
+                        );
+                        vectors.push((idx, *chunk.hash(), emb.clone()));
+                        continue;
+                    }
+                    trace!(
+                        "Generating embedding for chunk {:?} in doc {}",
+                        idx, doc_path
+                    );
+                    let chunk_text = &content[chunk.range().clone()];
+                    let mut embs = embedder.embed(&[chunk_text]).await?;
+                    let emb = embs.pop().unwrap();
+                    chunk.set_embedding(&embedder_id, emb.clone());
+                    vectors.push((idx, chunk.hash().clone(), emb));
+                }
             }
-            trace!(
-                "Generating embedding for chunk {:?} in doc {}",
-                chunk.chunk_idx(),
-                doc_path
-            );
-            let mut embs = embedder.embed(&[chunk.text()]).await?;
-            let emb = embs.pop().unwrap();
-            chunk
-                .embedding_entry(embedder.metadata_id())
-                .insert_entry(emb.clone());
-            vectors.push((chunk.chunk_idx().clone(), *chunk.hash(), emb));
-        }
+            vectors
+        };
         sender.send((id, vectors)).await.unwrap();
         // Save document with new embeddings so they can be loaded from disk later
         doc.save().await?;
@@ -159,7 +168,7 @@ impl Retriever {
         &self,
         query: Embedding,
         k: usize,
-    ) -> Result<Vec<(Arc<Document>, ChunkIdx, f32)>, AccessLibraryError> {
+    ) -> Result<Vec<(Arc<Document>, ChunkIdx, f32)>, RetrieveTopKError> {
         let results = self.embeddings.top_k(query, k).await;
         // TODO: load docs concurrently
         let mut output = Vec::new();
@@ -173,7 +182,8 @@ impl Retriever {
                     assert_eq!(hash, &r.doc_hash);
                     trace!("Loading doc {} from disk for top-k result", path.display());
                     let mut doc = self.collection.document(path).await?;
-                    doc.chunker_cache_mut(&self.chunker.metadata_id()).await?;
+                    // Load the chunks so the result can be read through `Document::loaded_text`
+                    doc.chunked_text(&self.chunker).await?;
                     Arc::new(doc)
                 }
             };
@@ -181,6 +191,18 @@ impl Retriever {
         }
         Ok(output)
     }
+}
+
+/// Errors that can occur when retrieving the top-k chunks for a query.
+#[derive(Debug, thiserror::Error)]
+pub enum RetrieveTopKError {
+    /// An error occurred while loading a document from the collection.
+    #[error("Retrieving top-k chunks failed due to error accessing library: {0}")]
+    Library(#[from] AccessLibraryError),
+
+    /// An error occurred while chunking a loaded document.
+    #[error("Retrieving top-k chunks failed due to chunking error: {0}")]
+    Chunk(#[from] ChunkDocumentError),
 }
 
 enum IncludedDoc {
@@ -195,8 +217,8 @@ pub enum InitRetrieverError {
     Library(#[from] AccessLibraryError),
 
     /// An error occurred while chunking a document to prepare it for embedding.
-    #[error("Retriever initialization failed due chunker error: {0}")]
-    Chunker(#[from] ChunkerError),
+    #[error("Retriever initialization failed due to chunking error: {0}")]
+    Chunk(#[from] ChunkDocumentError),
 
     /// An error occurred while generating or retrieving an embedding for a document chunk.
     #[error("Retriever initialization failed due to embedding error: {0}")]
@@ -261,6 +283,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_doc_vectors_reuses_stored_embeddings() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.txt" => "The cat sat.",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(4))
+            .try_into()
+            .unwrap();
+        let embedder: Comp<dyn EmbeddingModel> =
+            TryIntoComp(MockEmbedderExtension::new(vec!["the", "cat"]))
+                .try_into()
+                .unwrap();
+        let embedder_id = Id::<dyn EmbeddingModel>::from(&embedder);
+        let stored = Embedding::from(vec![42.0]);
+
+        let mut doc = collection.document(&dir.join("doc.txt")).await.unwrap();
+        {
+            let mut text = doc.chunked_text(&chunker).await.unwrap();
+            let mut part = text.parts_mut().next().unwrap();
+            part.chunks_mut()[0].set_embedding(&embedder_id, stored.clone());
+        }
+
+        let utils = Arc::new((chunker, embedder));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        Retriever::send_doc_vectors(doc, utils, tx).await.unwrap();
+
+        let (_, vectors) = rx.recv().await.unwrap();
+        assert_eq!(vectors.len(), 3);
+        assert_eq!(vectors[0].2.as_ref(), stored.as_ref());
+        assert_ne!(vectors[1].2.as_ref(), stored.as_ref());
+    }
+
+    #[tokio::test]
     #[test_log::test]
     async fn retriever_top_k() {
         let dir = TempTree::new(fs_tree! {
@@ -299,12 +356,16 @@ mod tests {
         assert_eq!(results.len(), 4);
         let chunks = results
             .iter()
-            .map(|(doc, chunk_idx, _sim)| doc.chunk(chunk_idx.clone()).unwrap())
+            .map(|(doc, idx, _sim)| {
+                let text = doc.loaded_text(&idx.chunker_id).unwrap();
+                let part = text.part(&idx.text_part_id).unwrap();
+                part.chunk(idx.chunk_idx).unwrap().content().to_string()
+            })
             .collect::<Vec<_>>();
-        assert_eq!(chunks[0].text(), "The cat sat on the big mat. ");
-        assert_eq!(chunks[1].text(), "The dog sat on the big mat.");
-        assert_eq!(chunks[2].text(), "The one bug is big and fat. ");
-        assert_eq!(chunks[3].text(), "The other bug is small and s");
+        assert_eq!(chunks[0], "The cat sat on the big mat. ");
+        assert_eq!(chunks[1], "The dog sat on the big mat.");
+        assert_eq!(chunks[2], "The one bug is big and fat. ");
+        assert_eq!(chunks[3], "The other bug is small and s");
         dir.iter();
     }
 }

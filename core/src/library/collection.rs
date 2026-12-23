@@ -10,7 +10,7 @@ use tokio::fs;
 
 use crate::{
     embedding::EmbeddingModel,
-    extension::Comp,
+    extension::{Comp, Id},
     library::{
         AccessLibraryError, COLLECTION_CONFIG_DIR, COLLECTION_METADATA_FILENAME, Document, Folder,
     },
@@ -173,7 +173,7 @@ impl Collection {
 
     pub fn vector_store(&self, embedder: &Comp<dyn EmbeddingModel>) -> VectorStore {
         let mut embeddings = self.inner.embeddings.lock().unwrap();
-        let id = embedder.metadata_id();
+        let id = Id::<dyn EmbeddingModel>::from(embedder);
         Clone::clone(embeddings.entry(id).or_insert_with(|| VectorStore::new()))
     }
 }
@@ -182,7 +182,7 @@ impl Collection {
 struct CollectionInner {
     absolute_path: PathBuf,
     metadata: CollectionMetadata,
-    embeddings: Mutex<HashMap<String, VectorStore>>,
+    embeddings: Mutex<HashMap<Id<dyn EmbeddingModel>, VectorStore>>,
 }
 
 impl PartialEq for CollectionInner {
