@@ -19,18 +19,17 @@ pub use document::{
     ChunkDocumentError,
     Document,
     DocumentMetadata,
-    // TextLocation,
-    MetadataLocation,
     NewSource,
     Part,
     Text,
+    TextLocation,
 };
 pub use folder::{Folder, ReadEntry};
 pub use retriever::Retriever;
 pub use scope::{PrelimFilter, Scope};
 pub use tag::Tag;
 
-const METADATA_EXTENSION: &str = "mark";
+const SIDECAR_EXTENSION: &str = "md";
 const ATTACHMENTS_DIR: &str = "attachments";
 const COLLECTION_CONFIG_DIR: &str = ".markhor";
 const COLLECTION_METADATA_FILENAME: &str = "collection.yaml";
@@ -61,8 +60,20 @@ pub enum AccessLibraryError {
     #[error("Metadata serialization/deserialization error")]
     MetadataFormat(#[from] serde_yaml_ng::Error),
 
-    #[error("Invalid metadata location: {0:?} ({1})")]
-    MetadataLocation(MetadataLocation, String),
+    #[error("{path} is not a document but holds the metadata of {source_path}")]
+    IsSidecar { path: PathBuf, source_path: PathBuf },
+
+    #[error("Cannot read metadata in {path}: {reason}")]
+    InvalidSidecar { path: PathBuf, reason: String },
+
+    #[error("Both file names that could hold the metadata of {0} are taken")]
+    SidecarNamesTaken(PathBuf),
+
+    #[error("Cannot create a separate metadata file for {0}: {1}")]
+    SidecarNotSupported(PathBuf, &'static str),
+
+    #[error("The permissions of {0} differ from the collection default, but there is no metadata to store them in")]
+    PermissionsNotStorable(PathBuf),
 
     #[error("Unknown permission {name:?} in metadata of {path}")]
     UnknownPermission { name: String, path: PathBuf },

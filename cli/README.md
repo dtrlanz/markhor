@@ -79,8 +79,11 @@ folder.
   kept, so that block may render differently from the original page.
 
 On success the path of the new document, relative to the collection, is printed.
-An existing document or sidecar with the same name is an error, and nothing is
-changed.
+The recognized text and metadata of `scan.pdf` are stored next to it in `scan.md`,
+or in `scan.pdf.md` if that name is taken.
+
+An existing document with the same name is an error, and so is having no file name
+left for the metadata. In either case nothing is changed.
 
 ## Logging
 

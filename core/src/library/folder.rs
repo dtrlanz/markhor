@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use tokio::fs::{self, ReadDir};
-use tracing::{debug, error, instrument};
+use tracing::{debug, error, instrument, warn};
 
-use crate::library::{AccessLibraryError, Document, METADATA_EXTENSION, NewSource};
+use crate::library::{AccessLibraryError, Document, NewSource, document};
 use crate::permissions::Permission;
 
 use super::Collection;
@@ -110,11 +110,15 @@ impl Folder {
         Document::create(self.collection.clone(), &path, source, required_permissions).await
     }
 
-    /// Returns whether a document or its metadata file already exists under `name`.
-    pub async fn has_document(&self, name: impl AsRef<str>) -> Result<bool, AccessLibraryError> {
-        let path = self.absolute_path.join(name.as_ref());
-        Ok(fs::try_exists(&path).await?
-            || fs::try_exists(path.with_added_extension(METADATA_EXTENSION)).await?)
+    /// Fails if [`Self::create_document`] could not create a document named `name`, because it or
+    /// its metadata already exists or because there is no file name left for its metadata.
+    ///
+    /// This is useful before doing expensive work to produce the document.
+    pub async fn check_new_document(
+        &self,
+        name: impl AsRef<str>,
+    ) -> Result<(), AccessLibraryError> {
+        document::check_new_document(&self.absolute_path.join(name.as_ref())).await
     }
 
     /// Opens the folder with the specified name.
@@ -194,14 +198,18 @@ impl Read {
                         let folder = open_folder(path, self.collection.clone()).await?;
                         ReadEntry::Folder(folder)
                     } else if metadata.is_file() {
-                        // Include source files only, ignore metadata files
-                        if path.extension().and_then(|ext| ext.to_str())
-                            == Some(crate::library::METADATA_EXTENSION)
-                        {
-                            continue;
-                        }
                         let document = match Document::open(self.collection.clone(), &path).await {
                             Ok(document) => document,
+                            Err(AccessLibraryError::IsSidecar { path, source_path }) => {
+                                if !fs::try_exists(&source_path).await? {
+                                    warn!(
+                                        "Skipping {}: it holds the metadata of {}, which is missing",
+                                        path.display(),
+                                        source_path.display()
+                                    );
+                                }
+                                continue;
+                            }
                             // A bad file must not stop the listing of its siblings.
                             Err(e) => {
                                 error!("Skipping {}: {e}", path.display());
@@ -298,6 +306,31 @@ mod tests {
             .unwrap();
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].path(), "good.md");
+    }
+
+    #[tokio::test]
+    async fn listing_includes_notes_but_not_sidecars() {
+        const SIDECAR: &str = "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\n---\ntext";
+        let dir = TempTree::new(fs_tree! {
+            "foo.pdf" => b"%PDF",
+            "foo.md" => SIDECAR,
+            "note.pdf" => b"%PDF",
+            "note.md" => "my note",
+            "note.pdf.md" => SIDECAR,
+            "orphan.md" => SIDECAR,
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+
+        let read = collection.root().read_recursive().await.unwrap();
+        let docs = read.into_vec().await.unwrap();
+        let mut paths: Vec<_> = docs
+            .iter()
+            .map(|doc| doc.path().to_str().unwrap())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["foo.pdf", "note.md", "note.pdf"]);
     }
 
     #[tokio::test]

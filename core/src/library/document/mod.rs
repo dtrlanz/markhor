@@ -1,5 +1,6 @@
 use mime::Mime;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -15,8 +16,8 @@ use crate::{
     chunking::{Chunker, ChunkerError},
     extension::{Comp, Id},
     library::{
-        ATTACHMENTS_DIR, AccessLibraryError, Collection, HashValue, METADATA_EXTENSION, Tag,
-        document::{cache::Cache, text::TextData},
+        ATTACHMENTS_DIR, AccessLibraryError, Collection, HashValue, Tag,
+        document::{cache::Cache, sidecar::SidecarMetadata, text::TextData},
     },
     markdown::{ToMarkdown, WITH_MILESTONES},
     permissions::{Permission, Restricted, normalize, permission_by_name},
@@ -24,7 +25,9 @@ use crate::{
 
 mod cache;
 pub mod chunks;
+mod sidecar;
 pub mod text;
+pub use sidecar::TextLocation;
 pub use text::{Part, Text, TextMut};
 
 #[derive(Debug, Clone)]
@@ -37,26 +40,25 @@ pub struct Document {
 
     /// Loaded on first use, see [`Self::load_text`]
     text: tokio::sync::OnceCell<TextData>,
-    text_source: TextSource,
 
-    /// Must match the file on disk until the text is loaded. Code that modifies the metadata has to
-    /// load the text first.
+    /// Like `metadata`, must match the files on disk until the text is loaded. Code that modifies
+    /// either has to load the text first.
+    storage: Storage,
     metadata: DocumentMetadata,
     metadata_hash: std::sync::OnceLock<HashValue>,
     cache: Cache,
 }
 
-/// Where the text of a document is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextSource {
-    /// The whole source file.
-    SourceFile,
-    /// The Markdown source file, excluding any metadata block.
-    MarkdownSourceFile,
-    /// The metadata file of a binary source, after the metadata block.
-    MetadataFile,
-    /// The document has no text.
-    None,
+/// Where the metadata of a document is stored, which also determines where its text is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Storage {
+    /// In the Markdown source file, before the text.
+    FrontMatter,
+    /// In a separate Markdown file.
+    Sidecar { path: PathBuf, text: TextLocation },
+    /// Not stored but inferred from the path and the collection. The text is in the source file if
+    /// that is a text file, and otherwise there is none.
+    Inferred,
 }
 
 /// Errors that can occur when chunking a document's text.
@@ -186,8 +188,16 @@ impl Document {
         &self.metadata
     }
 
-    fn metadata_block(&self) -> Result<String, serde_yaml_ng::Error> {
-        let yaml = serde_yaml_ng::to_string(&self.metadata)?;
+    /// The metadata as written to disk, in the form appropriate for `storage`.
+    fn metadata_block(&self, storage: &Storage) -> Result<String, serde_yaml_ng::Error> {
+        let yaml = match storage {
+            Storage::Sidecar { text, .. } => serde_yaml_ng::to_string(&SidecarMetadata::new(
+                &self.absolute_path,
+                *text,
+                &self.metadata,
+            ))?,
+            Storage::FrontMatter | Storage::Inferred => serde_yaml_ng::to_string(&self.metadata)?,
+        };
         Ok(format!("---\n{}---\n", yaml))
     }
 
@@ -261,8 +271,8 @@ impl Document {
     /// text afterwards with [`Document::text_mut`] and [`Document::save`]. Binary documents need
     /// [`NewSource::Bytes`] or [`NewSource::CopyFrom`].
     ///
-    /// Markdown keeps its metadata in the source file. Other sources keep it in a sidecar file
-    /// next to the source. The returned document's `absolute_path` is the canonical form of `path`.
+    /// Markdown keeps its metadata in the source file. Other sources keep it in a sidecar next to
+    /// the source, see [`Self::create_sidecar`]. The returned document's `absolute_path` is the canonical form of `path`.
     pub(crate) async fn create<'a>(
         collection: Collection,
         path: &Path,
@@ -291,7 +301,7 @@ impl Document {
         }
 
         let required_permissions = normalize(required_permissions);
-        let mut metadata = DocumentMetadata::from_path(&absolute_path, &required_permissions);
+        let metadata = DocumentMetadata::from_path(&absolute_path, &required_permissions);
         if matches!(source, NewSource::Empty) && !metadata.source_is_text() {
             return Err(AccessLibraryError::SourceRequired(absolute_path));
         }
@@ -300,15 +310,9 @@ impl Document {
         {
             return Err(AccessLibraryError::FileNotFound(from.clone()));
         }
-        metadata.metadata_location = if metadata.source_is_markdown() {
-            MetadataLocation::SourceFile
-        } else {
-            MetadataLocation::MetadataFile
-        };
-
-        let sidecar = absolute_path.with_added_extension(METADATA_EXTENSION);
-        if fs::try_exists(&sidecar).await? {
-            return Err(AccessLibraryError::FileAlreadyExists(sidecar));
+        // Check this before writing anything
+        if !is_markdown(&absolute_path) {
+            sidecar::available_path(&absolute_path).await?;
         }
 
         // `create_new` fails if the file exists. Errors from here on are not cleaned up, since
@@ -329,19 +333,12 @@ impl Document {
         drop(file);
 
         let cache = Cache::new(&absolute_path, &collection).await;
-        let text_source = if metadata.source_is_markdown() {
-            TextSource::MarkdownSourceFile
-        } else if metadata.source_is_text() {
-            TextSource::SourceFile
-        } else {
-            TextSource::MetadataFile
-        };
 
         let mut doc = Self {
             absolute_path,
             collection,
             text: TextData::new().into(),
-            text_source,
+            storage: Storage::Inferred,
             metadata,
             metadata_hash: Default::default(),
             cache,
@@ -352,14 +349,13 @@ impl Document {
         };
         if let Err(e) = result {
             // Remove only what this call created.
-            let _ = fs::remove_file(&doc.absolute_path).await;
-            let _ = fs::remove_file(&sidecar).await;
+            doc.remove_files().await;
             return Err(e);
         }
         Ok(doc)
     }
 
-    /// Loads the text of a newly written text source and saves the document's metadata.
+    /// Loads the text of a newly written text source and stores the document's metadata.
     async fn finish_create(&mut self) -> Result<(), AccessLibraryError> {
         if self.metadata.source_is_text() {
             let content = fs::read_to_string(&self.absolute_path).await?;
@@ -367,7 +363,60 @@ impl Document {
                 self.text.get_mut().unwrap().import(Some(&content), None);
             }
         }
-        self.save().await
+        if is_markdown(&self.absolute_path) {
+            self.storage = Storage::FrontMatter;
+            self.save().await
+        } else if self.metadata.source_is_text() {
+            self.create_sidecar(TextLocation::Source).await
+        } else {
+            self.create_sidecar(TextLocation::Sidecar).await
+        }
+    }
+
+    /// Gives the document a sidecar, a separate Markdown file that stores its metadata.
+    ///
+    /// The sidecar of `foo.pdf` is `foo.md`, or `foo.pdf.md` if that name is taken. The name does
+    /// not change afterwards. With [`TextLocation::Sidecar`], the text is stored in the sidecar from
+    /// then on, and the source file is never modified.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the document has a sidecar already, if both names are taken, or if the
+    /// source is Markdown, which stores its own metadata. [`TextLocation::Source`] is an error
+    /// unless the source is a text file.
+    pub async fn create_sidecar(&mut self, text: TextLocation) -> Result<(), AccessLibraryError> {
+        if is_markdown(&self.absolute_path) {
+            return Err(AccessLibraryError::SidecarNotSupported(
+                self.absolute_path.clone(),
+                "Markdown files store their own metadata",
+            ));
+        }
+        if text == TextLocation::Source && !self.metadata.source_is_text() {
+            return Err(AccessLibraryError::SidecarNotSupported(
+                self.absolute_path.clone(),
+                "text cannot be stored in a binary source file",
+            ));
+        }
+        if let Storage::Sidecar { path, .. } = &self.storage {
+            return Err(AccessLibraryError::FileAlreadyExists(path.clone()));
+        }
+
+        let mut doc_parts = self.metadata.doc_parts.clone();
+        let text_export = self.text().await?.export(&mut doc_parts);
+        self.metadata.doc_parts = doc_parts;
+
+        let path = sidecar::available_path(&self.absolute_path).await?;
+        let storage = Storage::Sidecar {
+            path: path.clone(),
+            text,
+        };
+        let mut content = self.metadata_block(&storage)?;
+        if text == TextLocation::Sidecar {
+            content.push_str(&text_export.unwrap_or_default());
+        }
+        write_new_file(&path, content.as_bytes()).await?;
+        self.storage = storage;
+        Ok(())
     }
 
     /// Opens an existing document. Only its metadata is read; the text is loaded on first use.
@@ -388,14 +437,14 @@ impl Document {
             return Err(AccessLibraryError::NotInCollection(absolute_path));
         }
 
-        let (metadata, text_source) = resolve_metadata(&absolute_path, &collection).await?;
+        let (metadata, storage) = resolve_metadata(&absolute_path, &collection).await?;
         let cache = Cache::new(&absolute_path, &collection).await;
 
         Ok(Document {
             absolute_path,
             collection,
             text: Default::default(),
-            text_source,
+            storage,
             metadata,
             metadata_hash: Default::default(),
             cache,
@@ -408,25 +457,34 @@ impl Document {
     /// that has become restricted since then could be accessed under the old permissions.
     #[instrument(skip(self), level = "debug", err)]
     async fn load_text(&self) -> Result<TextData, AccessLibraryError> {
-        let content = match self.text_source {
-            TextSource::SourceFile => Some(fs::read_to_string(&self.absolute_path).await?),
-            TextSource::MarkdownSourceFile => Some(read_markdown_text(&self.absolute_path).await?),
-            TextSource::MetadataFile => Some(read_markdown_text(&self.metadata_path()).await?)
-                .filter(|text| !text.trim_start().is_empty()),
-            TextSource::None => None,
+        let content = match &self.storage {
+            Storage::Sidecar {
+                path,
+                text: TextLocation::Sidecar,
+            } => Some(read_markdown_text(path).await?).filter(|text| !text.trim_start().is_empty()),
+            Storage::Sidecar {
+                text: TextLocation::Source,
+                ..
+            } => Some(fs::read_to_string(&self.absolute_path).await?),
+            Storage::FrontMatter => Some(read_markdown_text(&self.absolute_path).await?),
+            Storage::Inferred if is_markdown(&self.absolute_path) => {
+                Some(read_markdown_text(&self.absolute_path).await?)
+            }
+            Storage::Inferred if self.metadata.source_is_text() => {
+                Some(fs::read_to_string(&self.absolute_path).await?)
+            }
+            Storage::Inferred => None,
         };
 
         // Check the metadata after reading the text, not before. This way, if permissions are
         // tightened before restricted text is written, that text is never returned.
-        let (mut metadata, text_source) =
+        let (mut metadata, storage) =
             resolve_metadata(&self.absolute_path, &self.collection).await?;
-        if metadata.metadata_location == MetadataLocation::None
-            && self.metadata.metadata_location == MetadataLocation::None
-        {
+        if storage == Storage::Inferred && self.storage == Storage::Inferred {
             // Without stored metadata, the ID is generated anew each time.
             metadata.id = self.metadata.id;
         }
-        if metadata != self.metadata || text_source != self.text_source {
+        if metadata != self.metadata || storage != self.storage {
             return Err(AccessLibraryError::ChangedOnDisk(
                 self.absolute_path.clone(),
             ));
@@ -446,51 +504,47 @@ impl Document {
         let text_export = self.text().await?.export(&mut doc_parts);
         self.metadata.doc_parts = doc_parts;
         // Save text and metadata to appropriate location
-        match self.metadata.metadata_location {
-            MetadataLocation::SourceFile => {
-                if !self.metadata.source_is_markdown() {
-                    return Err(AccessLibraryError::MetadataLocation(
-                        self.metadata.metadata_location,
-                        "Cannot save metadata in source file that is not markdown".into(),
-                    ));
-                }
-                // Save both in source file
+        match &self.storage {
+            Storage::FrontMatter => {
                 debug!(
                     "Saving text and metadata in source file for document {:?}",
                     self.absolute_path
                 );
-                let mut output = self.metadata_block()?;
+                let mut output = self.metadata_block(&self.storage)?;
                 output.push_str(&text_export.unwrap_or_default());
                 fs::write(&self.absolute_path, output).await?;
             }
-            MetadataLocation::MetadataFile => {
-                if self.metadata.source_is_text() {
-                    // Save to separate files
-                    debug!(
-                        "Saving text in source file and metadata in metadata file for document {:?}",
-                        self.absolute_path
-                    );
-                    fs::write(&self.absolute_path, text_export.unwrap_or_default()).await?;
-                    trace!("Metadata file path: {:?}", self.metadata_path());
-                    fs::write(&self.metadata_path(), self.metadata_block()?).await?;
+            Storage::Sidecar { path, text } => {
+                debug!("Saving metadata in sidecar {:?}", path);
+                let exists = fs::try_exists(path).await?;
+                if exists && !sidecar::belongs_to(path, &self.absolute_path).await? {
+                    // Someone has put another file in its place
+                    return Err(AccessLibraryError::ChangedOnDisk(path.clone()));
+                }
+                let mut content = self.metadata_block(&self.storage)?;
+                match text {
+                    TextLocation::Sidecar => content.push_str(&text_export.unwrap_or_default()),
+                    TextLocation::Source => {
+                        if exists {
+                            // Not part of the document, but someone may have added notes
+                            let old = fs::read_to_string(path).await?;
+                            content.push_str(after_metadata_block(&old));
+                        }
+                        fs::write(&self.absolute_path, text_export.unwrap_or_default()).await?;
+                    }
+                }
+                if exists {
+                    fs::write(path, content).await?;
                 } else {
-                    // Source is not a text file. Save text in metadata file.
-                    debug!(
-                        "Saving text and metadata in metadata file for document {:?}",
-                        self.absolute_path
-                    );
-                    let mut content = self.metadata_block()?;
-                    content.push_str(&text_export.unwrap_or_default());
-                    fs::write(&self.metadata_path(), content).await?;
+                    write_new_file(path, content.as_bytes()).await?;
                 }
             }
-            MetadataLocation::None => {
+            Storage::Inferred => {
                 if self.metadata.required_permissions != self.collection.default_permissions() {
-                    // Permissions are inferred from the collection default on load, so they cannot
-                    // be stored without a metadata location. Fail before anything is written.
-                    return Err(AccessLibraryError::MetadataLocation(
-                        MetadataLocation::None,
-                        "Cannot save required_permissions that differ from the collection default without a metadata location".into(),
+                    // Permissions are inferred from the collection default on load, so others would
+                    // be lost. Fail before anything is written.
+                    return Err(AccessLibraryError::PermissionsNotStorable(
+                        self.absolute_path.clone(),
                     ));
                 }
                 if let Some(text) = text_export {
@@ -502,7 +556,7 @@ impl Document {
                         fs::write(&self.absolute_path, text).await?;
                     } else {
                         warn!(
-                            "Text will not be saved for document {:?} because metadata_location is None and source is not a text file.",
+                            "Text will not be saved for document {:?} because the source is not a text file and there is no sidecar.",
                             self.absolute_path
                         );
                     }
@@ -512,25 +566,15 @@ impl Document {
                     .inferrable(&self.absolute_path, self.collection.default_permissions())
                 {
                     warn!(
-                        "Metadata will not be saved for document {:?} because metadata_location is None.",
+                        "Metadata will not be saved for document {:?} because there is no place to store it.",
                         self.absolute_path
                     );
                 }
-            }
-            MetadataLocation::Unknown => {
-                return Err(AccessLibraryError::MetadataLocation(
-                    MetadataLocation::Unknown,
-                    "Invalid when saving".into(),
-                ));
             }
         }
 
         self.cache.save().await?;
         Ok(())
-    }
-
-    fn metadata_path(&self) -> PathBuf {
-        self.absolute_path.with_added_extension(METADATA_EXTENSION)
     }
 
     fn attachment_path_raw(&self, name: &str) -> PathBuf {
@@ -570,7 +614,7 @@ impl Document {
         Ok(path.strip_prefix(dir).unwrap().to_path_buf())
     }
 
-    /// Removes the document, its metadata file, and the given attachments, as left by a failed
+    /// Removes the document, its sidecar, and the given attachments, as left by a failed
     /// import. Directories are removed only when empty, so unrelated files are never deleted.
     ///
     /// `attachments` are paths relative to the directory containing the document, as returned by
@@ -585,8 +629,20 @@ impl Document {
             }
         }
         let _ = fs::remove_dir(dir.join(ATTACHMENTS_DIR)).await;
+        self.remove_files().await;
+    }
+
+    /// Removes the source file and the document's own sidecar, if any.
+    async fn remove_files(&self) {
+        if let Storage::Sidecar { path, .. } = &self.storage
+            && matches!(
+                sidecar::belongs_to(path, &self.absolute_path).await,
+                Ok(true)
+            )
+        {
+            let _ = fs::remove_file(path).await;
+        }
         let _ = fs::remove_file(&self.absolute_path).await;
-        let _ = fs::remove_file(self.absolute_path.with_added_extension(METADATA_EXTENSION)).await;
     }
 
     fn attachment_name(&self, path: &Path) -> Option<String> {
@@ -620,71 +676,103 @@ impl Restricted for Document {
     }
 }
 
-/// Finds the metadata of the document at `path`, and where its text is stored. The text itself is
-/// not read.
+/// Whether the file at `path` is Markdown and therefore stores its own metadata.
 ///
-/// Metadata is taken from the metadata file if there is one, then from the source file if that is
-/// Markdown. Failing that, it is inferred from the path and the collection.
+/// This goes by the path, since the type declared in the metadata may be wrong and is only known
+/// after deciding how to read the file.
+fn is_markdown(path: &Path) -> bool {
+    mime_guess2::from_path(path)
+        .first()
+        .is_some_and(|mime| mime.type_() == mime::TEXT && mime.subtype() == "markdown")
+}
+
+/// Fails unless a document can be created at `path`, i.e., neither the file nor a sidecar for it
+/// exists and there is a name available for a new sidecar if it needs one.
+pub(super) async fn check_new_document(path: &Path) -> Result<(), AccessLibraryError> {
+    if fs::try_exists(path).await? {
+        return Err(AccessLibraryError::FileAlreadyExists(path.to_path_buf()));
+    }
+    if !is_markdown(path) {
+        sidecar::available_path(path).await?;
+    }
+    Ok(())
+}
+
+/// Writes a file that must not exist yet. Leaves nothing behind on failure.
+async fn write_new_file(path: &Path, content: &[u8]) -> Result<(), AccessLibraryError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                AccessLibraryError::FileAlreadyExists(path.to_path_buf())
+            } else {
+                AccessLibraryError::Io(e)
+            }
+        })?;
+    let mut result = file.write_all(content).await;
+    if result.is_ok() {
+        result = file.flush().await;
+    }
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(path).await;
+    }
+    Ok(result?)
+}
+
+/// Finds the metadata of the document at `path`, and where it is stored. The text is not read.
+///
+/// Markdown files may contain metadata. Other files may have a sidecar. Failing that, the metadata
+/// is inferred from the path and the collection.
 async fn resolve_metadata(
     path: &Path,
     collection: &Collection,
-) -> Result<(DocumentMetadata, TextSource), AccessLibraryError> {
+) -> Result<(DocumentMetadata, Storage), AccessLibraryError> {
     let default_permissions = collection.default_permissions();
 
-    let metadata_path = path.with_added_extension(METADATA_EXTENSION);
-    match read_metadata_header::<DocumentMetadataFile>(&metadata_path).await {
-        Ok(Ok(file)) if file.metadata_location == MetadataLocation::MetadataFile => {
-            debug!("Loaded metadata from metadata file {:?}", metadata_path);
-            let metadata = file.into_metadata(default_permissions, &metadata_path)?;
-            let text_source = if metadata.source_is_text() {
-                TextSource::SourceFile
-            } else {
-                TextSource::MetadataFile
-            };
-            return Ok((metadata, text_source));
-        }
-        Ok(Ok(_)) => {
-            warn!(
-                "{:?} appears to be a metadata file and contains valid metadata, but does not declare metadata location as `metadata_location: metadata-file`; treating it as an independent file unrelated to {:?}",
-                metadata_path, path
-            );
-        }
-        Ok(Err(e)) => {
-            warn!(
-                "{:?} does not contain valid metadata ({}); treating it as an independent file unrelated to {:?}",
-                metadata_path, e, path
-            );
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            debug!(
-                "Metadata file not found for document {:?}, trying source file",
-                path
-            );
-        }
-        Err(e) => return Err(e.into()),
-    }
-
-    let mut inferred = DocumentMetadata::from_path(path, default_permissions);
-    inferred.metadata_location = MetadataLocation::None;
-
-    if inferred.source_is_markdown() {
-        let metadata = match read_metadata_header::<DocumentMetadataFile>(path).await? {
-            Ok(file) => file.into_metadata(default_permissions, path)?,
-            Err(e) => {
-                // Not an error. Metadata blocks are not required.
-                debug!("Could not read metadata from source file {:?}: {}", path, e);
-                inferred
+    if is_markdown(path) {
+        let metadata = match read_metadata_header(path).await? {
+            Ok(value) => {
+                if let Some(source_path) = sidecar::declared_source(path, &value)? {
+                    return Err(AccessLibraryError::IsSidecar {
+                        path: path.to_path_buf(),
+                        source_path,
+                    });
+                }
+                serde_yaml_ng::from_value::<DocumentMetadataFile>(value)
             }
+            Err(e) => Err(e),
         };
-        return Ok((metadata, TextSource::MarkdownSourceFile));
+        match metadata {
+            Ok(file) => {
+                let metadata = file.into_metadata(default_permissions, path)?;
+                return Ok((metadata, Storage::FrontMatter));
+            }
+            // Not an error. Metadata blocks are not required.
+            Err(e) => debug!("Could not read metadata from {:?}: {}", path, e),
+        }
+    } else if let Some(sidecar) = sidecar::find(path).await? {
+        debug!("Found metadata of {:?} in {:?}", path, sidecar.path);
+        let file: DocumentMetadataFile =
+            serde_yaml_ng::from_value(sidecar.metadata).map_err(|e| {
+                AccessLibraryError::InvalidSidecar {
+                    path: sidecar.path.clone(),
+                    reason: e.to_string(),
+                }
+            })?;
+        let metadata = file.into_metadata(default_permissions, &sidecar.path)?;
+        let storage = Storage::Sidecar {
+            path: sidecar.path,
+            text: sidecar.text,
+        };
+        return Ok((metadata, storage));
     }
 
-    let text_source = if inferred.source_is_text() {
-        TextSource::SourceFile
-    } else {
-        TextSource::None
-    };
-    Ok((inferred, text_source))
+    let inferred = DocumentMetadata::from_path(path, default_permissions);
+    Ok((inferred, Storage::Inferred))
 }
 
 /// Reads a Markdown file, leaving out its metadata block.
@@ -694,14 +782,40 @@ async fn read_markdown_text(path: &Path) -> Result<String, std::io::Error> {
     Ok(markdown.skip_metadata().as_ref().to_string())
 }
 
+fn is_opening_fence(line: &str) -> bool {
+    line.trim_start_matches('\u{feff}').starts_with("---")
+}
+
+fn is_closing_fence(line: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']).trim_end_matches(' ');
+    line == "---" || line == "..."
+}
+
+/// Returns everything after the metadata block, unchanged. `content` must have such a block.
+fn after_metadata_block(content: &str) -> &str {
+    let mut in_block = false;
+    let mut pos = 0;
+    for line in content.split_inclusive('\n') {
+        pos += line.len();
+        if in_block && is_closing_fence(line) {
+            break;
+        }
+        in_block |= is_opening_fence(line);
+    }
+    &content[pos..]
+}
+
 /// Reads the metadata block at the start of a Markdown file without reading the text after it.
+/// Returns an empty mapping if there is no such block.
 ///
-/// This only looks for the end of the block. The Markdown parser decides whether the block is valid,
-/// and it is given the whole file if it rejects the part read so far. Otherwise, a disagreement
+/// This only looks for the end of the block. The Markdown parser decides whether there is one, and
+/// it is given the whole file if it finds none in the part read so far. Otherwise, a disagreement
 /// between the two could cause the permissions in the block to be missed.
-async fn read_metadata_header<T: DeserializeOwned>(
+async fn read_metadata_header(
     path: &Path,
-) -> Result<Result<T, serde_yaml_ng::Error>, std::io::Error> {
+) -> Result<Result<Value, serde_yaml_ng::Error>, std::io::Error> {
+    let parse = |content: &str| content.to_markdown(WITH_MILESTONES).metadata::<Value>();
+
     let mut reader = BufReader::new(fs::File::open(path).await?);
     let mut content = String::new();
     let mut in_block = false;
@@ -709,28 +823,28 @@ async fn read_metadata_header<T: DeserializeOwned>(
         let line_start = content.len();
         if reader.read_line(&mut content).await? == 0 {
             // End of file
-            return Ok(content.to_markdown(WITH_MILESTONES).metadata());
+            return Ok(parse(&content));
         }
         let line = &content[line_start..];
 
         if in_block {
-            let line = line.trim_end_matches(['\r', '\n']).trim_end_matches(' ');
-            if line == "---" || line == "..." {
+            if is_closing_fence(line) {
                 break;
             }
-        } else if line.trim_start_matches('\u{feff}').starts_with("---") {
+        } else if is_opening_fence(line) {
             in_block = true;
         } else if !line.trim().is_empty() {
             // The text starts here, so there is no metadata block.
-            return Ok(content.to_markdown(WITH_MILESTONES).metadata());
+            return Ok(parse(&content));
         }
     }
 
-    if let Ok(metadata) = content.to_markdown(WITH_MILESTONES).metadata() {
-        return Ok(Ok(metadata));
+    let metadata = parse(&content);
+    if matches!(&metadata, Ok(Value::Mapping(mapping)) if mapping.is_empty()) {
+        reader.read_to_string(&mut content).await?;
+        return Ok(parse(&content));
     }
-    reader.read_to_string(&mut content).await?;
-    Ok(content.to_markdown(WITH_MILESTONES).metadata())
+    Ok(metadata)
 }
 
 async fn write_markdown_file<T: Serialize + ?Sized>(
@@ -750,37 +864,11 @@ async fn write_markdown_file<T: Serialize + ?Sized>(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MetadataLocation {
-    SourceFile,
-    MetadataFile,
-    None,
-    Unknown, // Used temporarily when opening a document, then replaced with
-             // the actual location
-}
-
-impl Default for MetadataLocation {
-    fn default() -> Self {
-        // Default is not `Unknown` because when you're deserializing metadata, you know where it
-        // is stored. Using `SourceFile` as default has the advantage that you can shave 1 line
-        // off metadata blocks in source files (since default values do not need to be serialized).
-        // The assumption is that in most cases, you'd rather have the source file slightly less
-        // cluttered than the metadata file.
-        MetadataLocation::SourceFile
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DocumentMetadata {
     pub id: Uuid,
     #[serde(with = "mime_serde")]
     pub mime: Mime,
-    // #[serde(default)] #[serde(skip_serializing_if = "is_default")]
-    // pub text_location: TextLocation,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "is_default")]
-    pub metadata_location: MetadataLocation,
     #[serde(default)]
     #[serde(skip_serializing_if = "is_default")]
     pub doc_parts: Option<String>,
@@ -795,8 +883,6 @@ impl DocumentMetadata {
         Self {
             id: Uuid::new_v4(),
             mime,
-            // text_location: Default::default(),
-            metadata_location: MetadataLocation::Unknown,
             doc_parts: Default::default(),
             required_permissions: required_permissions.to_vec(),
             other_fields: Default::default(),
@@ -842,8 +928,6 @@ struct DocumentMetadataFile {
     #[serde(with = "mime_serde")]
     mime: Mime,
     #[serde(default)]
-    metadata_location: MetadataLocation,
-    #[serde(default)]
     doc_parts: Option<String>,
     #[serde(default)]
     required_permissions: Option<Vec<String>>,
@@ -880,7 +964,6 @@ impl DocumentMetadataFile {
         Ok(DocumentMetadata {
             id: self.id,
             mime: self.mime,
-            metadata_location: self.metadata_location,
             doc_parts: self.doc_parts,
             required_permissions,
             other_fields: self.other_fields,
@@ -1242,7 +1325,7 @@ mod tests {
         // Metadata may only be changed once the text is loaded
         doc.text().await.unwrap();
         // Set locations
-        doc.metadata.metadata_location = MetadataLocation::SourceFile;
+        doc.storage = Storage::FrontMatter;
         // Set text
         doc.text
             .get_mut()
@@ -1263,21 +1346,18 @@ mod tests {
 
     #[tokio::test]
     #[test_log::test]
-    async fn save_text_in_source_metadata_in_metadata_file() {
+    async fn save_text_in_source_metadata_in_sidecar() {
         let dir = TempTree::new(fs_tree! {
-            "doc.md" => "",
+            "doc.txt" => "",
         })
         .await
         .unwrap();
         let collection = Collection::open(&dir).await.unwrap();
-        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
+        let mut doc = Document::open(collection.clone(), &dir.join("doc.txt"))
             .await
             .unwrap();
 
-        // Metadata may only be changed once the text is loaded
-        doc.text().await.unwrap();
-        // Set locations
-        doc.metadata.metadata_location = MetadataLocation::MetadataFile;
+        doc.create_sidecar(TextLocation::Source).await.unwrap();
         // Set text
         doc.text
             .get_mut()
@@ -1288,21 +1368,24 @@ mod tests {
         doc.save().await.unwrap();
 
         // Check source file has text
-        let source_content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
+        let source_content = fs::read_to_string(&dir.join("doc.txt")).await.unwrap();
         assert_eq!(source_content, "Hello world");
 
         // Check metadata file
-        let metadata_content =
-            fs::read_to_string(&dir.join(format!("doc.md.{}", METADATA_EXTENSION)))
-                .await
-                .unwrap();
+        let metadata_content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         let expected_metadata = serde_yaml_ng::to_string(&doc.metadata).unwrap();
-        assert_eq!(metadata_content, format!("---\n{}---\n", expected_metadata));
+        assert_eq!(
+            metadata_content,
+            format!(
+                "---\nsidecar_for: txt\ntext: source\n{}---\n",
+                expected_metadata
+            )
+        );
     }
 
     #[tokio::test]
     #[test_log::test]
-    async fn save_both_in_metadata_file() {
+    async fn save_both_in_sidecar() {
         let dir = TempTree::new(fs_tree! {
             "doc.pdf" => "",
         })
@@ -1313,10 +1396,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Metadata may only be changed once the text is loaded
-        doc.text().await.unwrap();
-        // Set locations
-        doc.metadata.metadata_location = MetadataLocation::MetadataFile;
+        doc.create_sidecar(TextLocation::Sidecar).await.unwrap();
         // Set text
         doc.text
             .get_mut()
@@ -1331,14 +1411,14 @@ mod tests {
         assert_eq!(source_content, "");
 
         // Check metadata file has both
-        let metadata_content =
-            fs::read_to_string(&dir.join(format!("doc.pdf.{}", METADATA_EXTENSION)))
-                .await
-                .unwrap();
+        let metadata_content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         let expected_metadata = serde_yaml_ng::to_string(&doc.metadata).unwrap();
         assert_eq!(
             metadata_content,
-            format!("---\n{}---\nHello world", expected_metadata)
+            format!(
+                "---\nsidecar_for: pdf\ntext: sidecar\n{}---\nHello world",
+                expected_metadata
+            )
         );
     }
 
@@ -1389,7 +1469,7 @@ mod tests {
         // Ensure metadata is saved
         // Metadata may only be changed once the text is loaded
         doc.text().await.unwrap();
-        doc.metadata.metadata_location = MetadataLocation::SourceFile;
+        doc.storage = Storage::FrontMatter;
 
         // Set metadata to have multiple text parts
         doc.metadata.doc_parts = Some("not-none".to_string());
@@ -1417,7 +1497,7 @@ mod tests {
         );
     }
 
-    // The following 8 tests cover the different constellations of original content (UTF-8 or
+    // The following 7 tests cover the different constellations of original content (UTF-8 or
     // binary), text content (UTF-8, if any) and metadata (YAML, if any) that the current
     // implementation is designed to support. The possibilities may be grouped by source
     // content as follows:
@@ -1425,24 +1505,24 @@ mod tests {
     // ## Source is Markdown
     // - no binary content
     // - text is always in source file
-    // - metadata may be in source file, in separate metadata file, or missing
+    // - metadata may be in source file or missing
     //
     // ## Source is UTF-8 but not Markdown (e.g., CSV)
     // - no binary content
     // - text is always in source file
-    // - metadata may be in separate metadata file or missing (metadata in source file is not
+    // - metadata may be in sidecar or missing (metadata in source file is not
     //   supported for non-Markdown files)
     //
     // ## Source is binary (or not guaranteed to be UTF-8)
     // - source file contains binary content, no text content
-    // - text (e.g., OCRed or transcribed) may be in separate metadata file or missing
-    // - metadata may be in separate metadata file or missing; if metadata file exists, it must
+    // - text (e.g., OCRed or transcribed) may be in sidecar or missing
+    // - metadata may be in sidecar or missing; if a sidecar exists, it must
     //   contain metadata and not text only
     //
     // Across all constellations, the implementation should infer which elements exist and where
     // they are located, even if metadata does not specify these details.
     //
-    // Moreover, the implementation should not modify files unexpectedly. Metadata files should
+    // Moreover, the implementation should not modify files unexpectedly. Sidecars should
     // not be created or updated implicitly when opening a document. When a document is loaded
     // and then saved without changes, files should remain unchanged.
 
@@ -1472,7 +1552,7 @@ mod tests {
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         assert_eq!(content, "hello world");
-        let metadata_path = dir.join(format!("doc.md.{}", METADATA_EXTENSION));
+        let metadata_path = dir.join("doc.md.md");
         assert_eq!(fs::try_exists(metadata_path).await.unwrap(), false);
     }
 
@@ -1511,44 +1591,6 @@ mod tests {
 
     #[tokio::test]
     #[test_log::test]
-    async fn markdown_with_separate_metadata_file() {
-        let dir = TempTree::new(fs_tree! {
-            "doc.md" => "hello world",
-            format!("doc.md.{}", METADATA_EXTENSION) => "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nmetadata_location: metadata-file\nrequired_permissions: []\n---\n",
-        }).await.unwrap();
-        let collection = Collection::open(&dir).await.unwrap();
-
-        // Load document
-        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
-            .await
-            .unwrap();
-        assert_eq!(doc.path(), "doc.md");
-        assert_eq!(
-            doc.text().await.unwrap().export(&mut None).as_deref(),
-            Some("hello world")
-        );
-        assert_eq!(
-            doc.metadata.id,
-            Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()
-        );
-
-        // Save document
-        doc.save().await.unwrap();
-
-        // File(s) must be unchanged
-        let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
-        assert_eq!(content, "hello world");
-        let metadata = fs::read_to_string(&dir.join(format!("doc.md.{}", METADATA_EXTENSION)))
-            .await
-            .unwrap();
-        assert_eq!(
-            metadata,
-            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nmetadata_location: metadata-file\nrequired_permissions: []\n---\n"
-        );
-    }
-
-    #[tokio::test]
-    #[test_log::test]
     async fn csv_without_metadata() {
         let dir = TempTree::new(fs_tree! {
             "doc.csv" => "a,b,c\n1,2,3",
@@ -1573,16 +1615,16 @@ mod tests {
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.csv")).await.unwrap();
         assert_eq!(content, "a,b,c\n1,2,3");
-        let metadata_path = dir.join(format!("doc.csv.{}", METADATA_EXTENSION));
+        let metadata_path = dir.join("doc.md");
         assert_eq!(fs::try_exists(metadata_path).await.unwrap(), false);
     }
 
     #[tokio::test]
     #[test_log::test]
-    async fn csv_with_separate_metadata_file() {
+    async fn csv_with_sidecar() {
         let dir = TempTree::new(fs_tree! {
             "doc.csv" => "a,b,c\n1,2,3",
-            format!("doc.csv.{}", METADATA_EXTENSION) => "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/csv\nmetadata_location: metadata-file\nrequired_permissions: []\n---\n",
+            "doc.md" => "---\nsidecar_for: csv\ntext: source\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/csv\nrequired_permissions: []\n---\n",
         }).await.unwrap();
         let collection = Collection::open(&dir).await.unwrap();
 
@@ -1606,12 +1648,10 @@ mod tests {
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.csv")).await.unwrap();
         assert_eq!(content, "a,b,c\n1,2,3");
-        let metadata = fs::read_to_string(&dir.join(format!("doc.csv.{}", METADATA_EXTENSION)))
-            .await
-            .unwrap();
+        let metadata = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         assert_eq!(
             metadata,
-            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/csv\nmetadata_location: metadata-file\nrequired_permissions: []\n---\n"
+            "---\nsidecar_for: csv\ntext: source\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/csv\nrequired_permissions: []\n---\n"
         );
     }
 
@@ -1639,7 +1679,7 @@ mod tests {
             content,
             "%PDF-1.4\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF"
         );
-        let metadata_path = dir.join(format!("doc.pdf.{}", METADATA_EXTENSION));
+        let metadata_path = dir.join("doc.md");
         assert_eq!(fs::try_exists(metadata_path).await.unwrap(), false);
     }
 
@@ -1648,7 +1688,7 @@ mod tests {
     async fn pdf_with_metadata_without_text() {
         let dir = TempTree::new(fs_tree! {
             "doc.pdf" => "%PDF-1.4\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF",
-            format!("doc.pdf.{}", METADATA_EXTENSION) => "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nmetadata_location: metadata-file\nrequired_permissions: []\n---\n",
+            "doc.md" => "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nrequired_permissions: []\n---\n",
         }).await.unwrap();
         let collection = Collection::open(&dir).await.unwrap();
 
@@ -1672,12 +1712,10 @@ mod tests {
             content,
             "%PDF-1.4\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF"
         );
-        let metadata = fs::read_to_string(&dir.join(format!("doc.pdf.{}", METADATA_EXTENSION)))
-            .await
-            .unwrap();
+        let metadata = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         assert_eq!(
             metadata,
-            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nmetadata_location: metadata-file\nrequired_permissions: []\n---\n"
+            "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nrequired_permissions: []\n---\n"
         );
     }
 
@@ -1686,7 +1724,7 @@ mod tests {
     async fn pdf_with_text_and_metadata() {
         let dir = TempTree::new(fs_tree! {
             "doc.pdf" => "%PDF-1.4\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF",
-            format!("doc.pdf.{}", METADATA_EXTENSION) => "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nmetadata_location: metadata-file\nrequired_permissions: []\n---\nHello world",
+            "doc.md" => "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nrequired_permissions: []\n---\nHello world",
         }).await.unwrap();
         let collection = Collection::open(&dir).await.unwrap();
 
@@ -1713,12 +1751,10 @@ mod tests {
             content,
             "%PDF-1.4\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF"
         );
-        let metadata = fs::read_to_string(&dir.join(format!("doc.pdf.{}", METADATA_EXTENSION)))
-            .await
-            .unwrap();
+        let metadata = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         assert_eq!(
             metadata,
-            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nmetadata_location: metadata-file\nrequired_permissions: []\n---\nHello world"
+            "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nrequired_permissions: []\n---\nHello world"
         );
     }
 
@@ -1768,11 +1804,7 @@ mod tests {
             content,
             format!("---\n{}---\nHello world", expected_metadata)
         );
-        assert!(
-            !fs::try_exists(dir.join(format!("doc.md.{}", METADATA_EXTENSION)))
-                .await
-                .unwrap()
-        );
+        assert!(!fs::try_exists(dir.join("doc.md.md")).await.unwrap());
 
         let reopened = Document::open(collection, &dir.join("doc.md"))
             .await
@@ -1829,11 +1861,7 @@ mod tests {
 
         assert_eq!(doc.metadata().mime, mime::IMAGE_PNG);
         assert_eq!(fs::read(&dir.join("scan.png")).await.unwrap(), b"png-bytes");
-        assert!(
-            fs::try_exists(dir.join(format!("scan.png.{}", METADATA_EXTENSION)))
-                .await
-                .unwrap()
-        );
+        assert!(fs::try_exists(dir.join("scan.md")).await.unwrap());
 
         let reopened = Document::open(collection, &dir.join("scan.png"))
             .await
@@ -1884,41 +1912,28 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AccessLibraryError::FileNotFound(_)), "{err}");
         assert!(!fs::try_exists(dir.join("scan.png")).await.unwrap());
-        assert!(
-            !fs::try_exists(dir.join(format!("scan.png.{}", METADATA_EXTENSION)))
-                .await
-                .unwrap()
-        );
+        assert!(!fs::try_exists(dir.join("scan.md")).await.unwrap());
     }
 
     #[tokio::test]
     #[test_log::test]
     async fn create_keeps_existing_sidecar_when_source_is_missing() {
-        let sidecar = format!("scan.png.{}", METADATA_EXTENSION);
-        let dir = TempTree::new(fs_tree! {
-            sidecar.clone() => "orphaned metadata",
-        })
-        .await
-        .unwrap();
-        let collection = Collection::open(&dir).await.unwrap();
+        for name in ["scan.md", "scan.png.md"] {
+            let orphan = sidecar_file("png", "image/png", "public", "only copy");
+            let dir = TempTree::new(fs_tree! {
+                name => { orphan.clone() },
+            })
+            .await
+            .unwrap();
 
-        let err = Document::create(
-            collection,
-            &dir.join("scan.png"),
-            NewSource::Bytes(&b"png-bytes".to_vec()),
-            &[],
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, AccessLibraryError::FileAlreadyExists(_)),
-            "{err}"
-        );
-        assert_eq!(
-            fs::read_to_string(&dir.join(&sidecar)).await.unwrap(),
-            "orphaned metadata"
-        );
-        assert!(!fs::try_exists(dir.join("scan.png")).await.unwrap());
+            let err = create_doc(&dir, "scan.png").await.unwrap_err();
+            assert!(
+                matches!(err, AccessLibraryError::FileAlreadyExists(_)),
+                "{err}"
+            );
+            assert_eq!(read_file(&dir, name).await, orphan);
+            assert!(!dir.join("scan.png").exists());
+        }
     }
 
     #[tokio::test]
@@ -2040,7 +2055,7 @@ mod tests {
         let mut doc = Document::open(collection, &dir.join("notes.txt"))
             .await
             .unwrap();
-        assert_eq!(doc.metadata.metadata_location, MetadataLocation::None);
+        assert_eq!(doc.storage, Storage::Inferred);
 
         // Metadata may only be changed once the text is loaded
         doc.text().await.unwrap();
@@ -2048,10 +2063,7 @@ mod tests {
         doc.text.get_mut().unwrap().import(Some("changed"), None);
         let err = doc.save().await.unwrap_err();
         assert!(
-            matches!(
-                err,
-                AccessLibraryError::MetadataLocation(MetadataLocation::None, _)
-            ),
+            matches!(err, AccessLibraryError::PermissionsNotStorable(_)),
             "{err}"
         );
 
@@ -2059,11 +2071,7 @@ mod tests {
             fs::read_to_string(&dir.join("notes.txt")).await.unwrap(),
             "hello"
         );
-        assert!(
-            !fs::try_exists(dir.join(format!("notes.txt.{}", METADATA_EXTENSION)))
-                .await
-                .unwrap()
-        );
+        assert!(!fs::try_exists(dir.join("notes.md")).await.unwrap());
     }
 
     // Lazy loading
@@ -2078,16 +2086,40 @@ mod tests {
         )
     }
 
-    /// Contents of a sidecar file. `text` is only meaningful for binary sources.
-    fn sidecar_file(mime: &str, permission: &str, text: &str) -> String {
+    /// Contents of a sidecar. The text is in the source file if that is a text file.
+    fn sidecar_file(extension: &str, mime: &str, permission: &str, text: &str) -> String {
+        let location = if mime.starts_with("text/") {
+            "source"
+        } else {
+            "sidecar"
+        };
         format!(
-            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: {mime}\nmetadata_location: metadata-file\nrequired_permissions: [{permission}]\n---\n{text}"
+            "---\nsidecar_for: {extension}\ntext: {location}\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: {mime}\nrequired_permissions: [{permission}]\n---\n{text}"
         )
     }
 
-    async fn open_doc(dir: &TempTree<'_>, name: &str) -> Document {
+    async fn try_open_doc(dir: &TempTree<'_>, name: &str) -> Result<Document, AccessLibraryError> {
         let collection = Collection::open(dir).await.unwrap();
-        Document::open(collection, &dir.join(name)).await.unwrap()
+        Document::open(collection, &dir.join(name)).await
+    }
+
+    async fn create_doc(dir: &TempTree<'_>, name: &str) -> Result<Document, AccessLibraryError> {
+        let collection = Collection::open(dir).await.unwrap();
+        Document::create(
+            collection,
+            &dir.join(name),
+            NewSource::Bytes(b"content"),
+            &[],
+        )
+        .await
+    }
+
+    async fn read_file(dir: &TempTree<'_>, name: &str) -> String {
+        fs::read_to_string(dir.join(name)).await.unwrap()
+    }
+
+    async fn open_doc(dir: &TempTree<'_>, name: &str) -> Document {
+        try_open_doc(dir, name).await.unwrap()
     }
 
     async fn read_text(doc: &Document) -> Option<String> {
@@ -2168,8 +2200,8 @@ mod tests {
     async fn open_does_not_read_text_in_sidecar() {
         let dir = TempTree::new(fs_tree! {
             "doc.pdf" => PDF,
-            "doc.pdf.mark" => {
-                [sidecar_file("application/pdf", "public", "").as_bytes(), INVALID_UTF8].concat()
+            "doc.md" => {
+                [sidecar_file("pdf", "application/pdf", "public", "").as_bytes(), INVALID_UTF8].concat()
             },
         })
         .await
@@ -2218,14 +2250,14 @@ mod tests {
     async fn text_is_refused_after_sidecar_of_binary_source_changes() {
         let mut dir = TempTree::new(fs_tree! {
             "doc.pdf" => PDF,
-            "doc.pdf.mark" => { sidecar_file("application/pdf", "public", "old") },
+            "doc.md" => { sidecar_file("pdf", "application/pdf", "public", "old") },
         })
         .await
         .unwrap();
         let doc = open_doc(&dir, "doc.pdf").await;
 
         dir.add(fs_tree! {
-            "doc.pdf.mark" => { sidecar_file("application/pdf", "on-device", "secret") },
+            "doc.md" => { sidecar_file("pdf", "application/pdf", "on-device", "secret") },
         })
         .await
         .unwrap();
@@ -2236,7 +2268,7 @@ mod tests {
     async fn text_is_refused_after_sidecar_of_text_source_changes() {
         let mut dir = TempTree::new(fs_tree! {
             "doc.txt" => "old",
-            "doc.txt.mark" => { sidecar_file("text/plain", "public", "") },
+            "doc.md" => { sidecar_file("txt", "text/plain", "public", "") },
         })
         .await
         .unwrap();
@@ -2244,7 +2276,7 @@ mod tests {
 
         dir.add(fs_tree! {
             "doc.txt" => "secret",
-            "doc.txt.mark" => { sidecar_file("text/plain", "on-device", "") },
+            "doc.md" => { sidecar_file("txt", "text/plain", "on-device", "") },
         })
         .await
         .unwrap();
@@ -2262,7 +2294,7 @@ mod tests {
 
         dir.add(fs_tree! {
             "doc.txt" => "secret",
-            "doc.txt.mark" => { sidecar_file("text/plain", "on-device", "") },
+            "doc.md" => { sidecar_file("txt", "text/plain", "on-device", "") },
         })
         .await
         .unwrap();
@@ -2368,10 +2400,11 @@ mod tests {
     async fn save_keeps_unread_text_parts_in_sidecar() {
         let dir = TempTree::new(fs_tree! {
             "doc.pdf" => PDF,
-            "doc.pdf.mark" => "---
+            "doc.md" => "---
 id: 123e4567-e89b-12d3-a456-426614174000
 mime: application/pdf
-metadata_location: metadata-file
+sidecar_for: pdf
+text: sidecar
 doc_parts: ''
 required_permissions: [public]
 ---
@@ -2430,5 +2463,344 @@ two
             let header = read_metadata_header(&dir.join("doc.md")).await.unwrap();
             assert_eq!(title(header).as_deref(), expected, "header: {contents:?}");
         }
+    }
+
+    // Sidecars
+
+    const PDF_MIME: &str = "application/pdf";
+    const DOCX_MIME: &str =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    #[tokio::test]
+    async fn sidecar_has_plain_name_by_default() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.docx" => b"docx",
+            "foo.md" => { sidecar_file("docx", DOCX_MIME, "public", "text") },
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "foo.docx").await;
+        assert_eq!(doc.permissions_required(), &[PUBLIC]);
+        assert_eq!(read_text(&doc).await.as_deref(), Some("text"));
+    }
+
+    #[tokio::test]
+    async fn longer_sidecar_name_is_used_beside_a_note() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.docx" => b"docx",
+            "foo.md" => "my note",
+            "foo.docx.md" => { sidecar_file("docx", DOCX_MIME, "public", "text") },
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "foo.docx").await;
+        assert_eq!(read_text(&doc).await.as_deref(), Some("text"));
+        let note = open_doc(&dir, "foo.md").await;
+        assert_eq!(read_text(&note).await.as_deref(), Some("my note"));
+    }
+
+    #[tokio::test]
+    async fn sources_with_the_same_stem_have_separate_sidecars() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.pdf" => PDF,
+            "foo.docx" => b"docx",
+            "foo.md" => { sidecar_file("pdf", PDF_MIME, "public", "from pdf") },
+            "foo.docx.md" => { sidecar_file("docx", DOCX_MIME, "on-device", "from docx") },
+        })
+        .await
+        .unwrap();
+
+        let pdf = open_doc(&dir, "foo.pdf").await;
+        assert_eq!(read_text(&pdf).await.as_deref(), Some("from pdf"));
+        let docx = open_doc(&dir, "foo.docx").await;
+        assert_eq!(docx.permissions_required(), &[ON_DEVICE]);
+        assert_eq!(read_text(&docx).await.as_deref(), Some("from docx"));
+    }
+
+    #[tokio::test]
+    async fn plain_name_wins_if_two_sidecars_claim_a_source() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.docx" => b"docx",
+            "foo.md" => { sidecar_file("docx", DOCX_MIME, "public", "plain") },
+            "foo.docx.md" => { sidecar_file("docx", DOCX_MIME, "public", "longer") },
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "foo.docx").await;
+        assert_eq!(read_text(&doc).await.as_deref(), Some("plain"));
+    }
+
+    #[tokio::test]
+    async fn repeated_extension_does_not_claim_the_wrong_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.docx" => b"docx",
+            "foo.docx.docx" => b"docx",
+            "foo.docx.md" => { sidecar_file("docx", DOCX_MIME, "public", "text") },
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            read_text(&open_doc(&dir, "foo.docx").await)
+                .await
+                .as_deref(),
+            Some("text")
+        );
+        let other = open_doc(&dir, "foo.docx.docx").await;
+        assert_eq!(other.storage, Storage::Inferred);
+    }
+
+    #[tokio::test]
+    async fn source_without_extension_can_have_a_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "LICENSE" => "MIT",
+            "LICENSE.md" => { sidecar_file("''", "application/octet-stream", "public", "text") },
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "LICENSE").await;
+        assert_eq!(read_text(&doc).await.as_deref(), Some("text"));
+    }
+
+    #[tokio::test]
+    async fn case_of_declared_extension_is_ignored() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.PDF" => PDF,
+            "foo.md" => { sidecar_file("pdf", PDF_MIME, "public", "text") },
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "foo.PDF").await;
+        assert_eq!(doc.permissions_required(), &[PUBLIC]);
+    }
+
+    #[tokio::test]
+    async fn unreadable_sidecar_is_an_error() {
+        let broken_yaml = "---\nrequired_permissions: [unclosed\n---\n".to_string();
+        let path_as_extension = sidecar_file("../secret.pdf", PDF_MIME, "public", "");
+        let no_text_location =
+            sidecar_file("pdf", PDF_MIME, "public", "").replace("text: sidecar\n", "");
+        let no_id = "---\nsidecar_for: pdf\ntext: sidecar\n---\n".to_string();
+
+        for sidecar in [broken_yaml, path_as_extension, no_text_location, no_id] {
+            let dir = TempTree::new(fs_tree! {
+                "foo.pdf" => PDF,
+                "foo.md" => { sidecar.clone() },
+            })
+            .await
+            .unwrap();
+            let result = try_open_doc(&dir, "foo.pdf").await;
+            assert!(
+                matches!(result, Err(AccessLibraryError::InvalidSidecar { .. })),
+                "{sidecar}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sidecar_cannot_be_opened_as_document() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.pdf" => PDF,
+            "foo.md" => { sidecar_file("pdf", PDF_MIME, "public", "text") },
+        })
+        .await
+        .unwrap();
+
+        match try_open_doc(&dir, "foo.md").await {
+            Err(AccessLibraryError::IsSidecar { source_path, .. }) => {
+                assert_eq!(source_path.file_name().unwrap(), "foo.pdf");
+            }
+            result => panic!("{result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn text_source_can_keep_its_text_in_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "page.html" => "<p>hello</p>",
+            "page.md" => "---
+sidecar_for: html
+text: sidecar
+id: 123e4567-e89b-12d3-a456-426614174000
+mime: text/html
+required_permissions: [public]
+---
+hello",
+        })
+        .await
+        .unwrap();
+
+        let mut doc = open_doc(&dir, "page.html").await;
+        assert_eq!(read_text(&doc).await.as_deref(), Some("hello"));
+
+        let mut text = doc.text_mut().await.unwrap();
+        text.parts_mut().next().unwrap().content_mut().push('!');
+        doc.save().await.unwrap();
+        assert_eq!(read_file(&dir, "page.html").await, "<p>hello</p>");
+        assert!(read_file(&dir, "page.md").await.ends_with("\n---\nhello!"));
+    }
+
+    #[tokio::test]
+    async fn declared_mime_does_not_affect_how_markdown_is_read() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "hello").replace("text/markdown", PDF_MIME) },
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "doc.md").await;
+        assert_eq!(doc.permissions_required(), &[PUBLIC]);
+        assert_eq!(read_text(&doc).await.as_deref(), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn create_uses_longer_sidecar_name_beside_a_note() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.md" => "my note",
+        })
+        .await
+        .unwrap();
+
+        let doc = create_doc(&dir, "foo.pdf").await.unwrap();
+        assert_eq!(read_file(&dir, "foo.md").await, "my note");
+        assert_eq!(open_doc(&dir, "foo.pdf").await.id(), doc.id());
+        assert!(dir.join("foo.pdf.md").exists());
+    }
+
+    #[tokio::test]
+    async fn create_changes_nothing_if_both_sidecar_names_are_taken() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.md" => "my note",
+            "foo.pdf.md" => "another note",
+        })
+        .await
+        .unwrap();
+
+        let err = create_doc(&dir, "foo.pdf").await.unwrap_err();
+        assert!(
+            matches!(err, AccessLibraryError::SidecarNamesTaken(_)),
+            "{err}"
+        );
+        assert!(!dir.join("foo.pdf").exists());
+        assert_eq!(read_file(&dir, "foo.md").await, "my note");
+        assert_eq!(read_file(&dir, "foo.pdf.md").await, "another note");
+    }
+
+    #[tokio::test]
+    async fn existing_document_can_be_given_a_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.pdf" => PDF,
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "foo.pdf").await;
+
+        let result = doc.create_sidecar(TextLocation::Source).await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::SidecarNotSupported(..))),
+            "{result:?}"
+        );
+
+        doc.create_sidecar(TextLocation::Sidecar).await.unwrap();
+        doc.text_mut().await.unwrap().push_part("", "text");
+        doc.save().await.unwrap();
+
+        let reopened = open_doc(&dir, "foo.pdf").await;
+        assert_eq!(reopened.id(), doc.id());
+        assert_eq!(read_text(&reopened).await.as_deref(), Some("text"));
+        assert_eq!(fs::read(dir.join("foo.pdf")).await.unwrap(), PDF);
+    }
+
+    #[tokio::test]
+    async fn markdown_cannot_be_given_a_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.md" => "hello",
+        })
+        .await
+        .unwrap();
+
+        let mut doc = open_doc(&dir, "foo.md").await;
+        let result = doc.create_sidecar(TextLocation::Sidecar).await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::SidecarNotSupported(..))),
+            "{result:?}"
+        );
+        assert!(!dir.join("foo.md.md").exists());
+    }
+
+    #[tokio::test]
+    async fn save_does_not_overwrite_a_note_that_replaced_the_sidecar() {
+        let mut dir = TempTree::new(fs_tree! {
+            "foo.txt" => "old",
+            "foo.md" => { sidecar_file("txt", "text/plain", "public", "") },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "foo.txt").await;
+        doc.text_mut().await.unwrap().push_part("extra", "new");
+
+        dir.add(fs_tree! {
+            "foo.md" => "my note",
+        })
+        .await
+        .unwrap();
+
+        let result = doc.save().await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::ChangedOnDisk(_))),
+            "{result:?}"
+        );
+        assert_eq!(read_file(&dir, "foo.md").await, "my note");
+        assert_eq!(read_file(&dir, "foo.txt").await, "old");
+    }
+
+    #[tokio::test]
+    async fn save_keeps_notes_in_sidecar_of_text_source() {
+        // A link definition is invisible to the Markdown parser, so it is easily lost.
+        let notes = "\n[a]: b\n\nmy note\n";
+        let dir = TempTree::new(fs_tree! {
+            "foo.txt" => "text",
+            "foo.md" => { sidecar_file("txt", "text/plain", "public", notes) },
+        })
+        .await
+        .unwrap();
+
+        open_doc(&dir, "foo.txt").await.save().await.unwrap();
+        let saved = read_file(&dir, "foo.md").await;
+        assert_eq!(saved.split_once("\n---\n").unwrap().1, notes);
+    }
+
+    #[tokio::test]
+    async fn discard_removes_only_the_documents_own_files() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.md" => "my note",
+        })
+        .await
+        .unwrap();
+
+        let doc = create_doc(&dir, "foo.pdf").await.unwrap();
+        doc.discard(&[]).await;
+        assert!(!dir.join("foo.pdf").exists());
+        assert!(!dir.join("foo.pdf.md").exists());
+        assert_eq!(read_file(&dir, "foo.md").await, "my note");
+    }
+
+    #[tokio::test]
+    async fn discard_keeps_a_note_that_replaced_the_sidecar() {
+        let mut dir = TempTree::new(fs_tree! {}).await.unwrap();
+        let doc = create_doc(&dir, "foo.pdf").await.unwrap();
+        dir.add(fs_tree! {
+            "foo.md" => "my note",
+        })
+        .await
+        .unwrap();
+
+        doc.discard(&[]).await;
+        assert_eq!(read_file(&dir, "foo.md").await, "my note");
     }
 }

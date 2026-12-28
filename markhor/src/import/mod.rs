@@ -77,9 +77,16 @@ pub async fn import(
     options: &ImportOptions,
 ) -> Result<Document, ImportError> {
     let name = document_name(&input)?;
-    if folder.has_document(&name).await? {
-        return Err(ImportError::NameClash(folder.path().join(&name)));
-    }
+    let create_error = |e| match e {
+        AccessLibraryError::FileAlreadyExists(_) => {
+            ImportError::NameClash(folder.path().join(&name))
+        }
+        e => ImportError::Library(e),
+    };
+    folder
+        .check_new_document(&name)
+        .await
+        .map_err(create_error)?;
 
     let (output, original) = match input {
         OcrInput::Path(path) => {
@@ -133,12 +140,7 @@ pub async fn import(
                 .await
         }
     };
-    let mut doc = created.map_err(|e| match e {
-        AccessLibraryError::FileAlreadyExists(_) => {
-            ImportError::NameClash(folder.path().join(&name))
-        }
-        e => ImportError::Library(e),
-    })?;
+    let mut doc = created.map_err(create_error)?;
 
     let mut attachments = Vec::new();
     match store_text(&mut doc, output.pages, options.page_mode, &mut attachments).await {
@@ -258,7 +260,7 @@ mod tests {
 
     // Mirror the layout constants used by `markhor_core::library`.
     const ATTACHMENTS_DIR: &str = "attachments";
-    const METADATA_EXTENSION: &str = "mark";
+    const SIDECAR_EXTENSION: &str = "md";
 
     /// Returns fixed pages for any document, or fails if `fail` is set.
     struct FixedOcr {
@@ -405,7 +407,7 @@ mod tests {
         .await
         .unwrap();
 
-        // The original is copied into the collection and its metadata sidecar is `<name>.mark`.
+        // The original is copied into the collection and its metadata is stored next to it.
         assert_eq!(
             std::fs::read(collection.path().join("scan.png")).unwrap(),
             b"png-bytes"
@@ -414,7 +416,7 @@ mod tests {
             collection
                 .path()
                 .join("scan.png")
-                .with_added_extension(METADATA_EXTENSION)
+                .with_extension(SIDECAR_EXTENSION)
                 .is_file()
         );
 
@@ -583,6 +585,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ocr_is_not_run_if_metadata_cannot_be_stored() {
+        let (_collection_dir, collection) = collection().await;
+        std::fs::write(collection.path().join("scan.md"), "my note").unwrap();
+        std::fs::write(collection.path().join("scan.png.md"), "another note").unwrap();
+        let (_src_dir, src) = source("scan.png", b"png-bytes");
+        // If this model were called, the error would be `ImportError::Ocr`.
+        let model = FixedOcr {
+            pages: vec![],
+            fail: true,
+        };
+
+        let err = import(
+            &collection.root(),
+            OcrInput::Path(src),
+            &model,
+            &ImportOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::Library(AccessLibraryError::SidecarNamesTaken(_))
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_ocr_leaves_no_files_behind() {
         let (_collection_dir, collection) = collection().await;
         let (_src_dir, src) = source("scan.png", b"png-bytes");
@@ -606,7 +637,7 @@ mod tests {
             !collection
                 .path()
                 .join("scan.png")
-                .with_added_extension(METADATA_EXTENSION)
+                .with_extension(SIDECAR_EXTENSION)
                 .exists()
         );
         assert!(!collection.path().join(ATTACHMENTS_DIR).exists());
@@ -642,7 +673,7 @@ mod tests {
             !collection
                 .path()
                 .join("scan.png")
-                .with_added_extension(METADATA_EXTENSION)
+                .with_extension(SIDECAR_EXTENSION)
                 .exists()
         );
         assert_eq!(
