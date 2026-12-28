@@ -422,7 +422,7 @@ mod tests {
 
         // Reopening from disk must yield the same parts, not one part holding raw milestones.
         let reopened = collection.document("scan.png").await.unwrap();
-        assert_eq!(reopened.metadata().mime, mime::IMAGE_PNG);
+        assert_eq!(reopened.mime(), mime::IMAGE_PNG);
         let contents: Vec<&str> = reopened
             .text()
             .await

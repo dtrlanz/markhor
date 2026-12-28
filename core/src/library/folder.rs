@@ -105,8 +105,6 @@ impl Folder {
             );
         }
         let path = self.absolute_path.join(name);
-        let required_permissions =
-            required_permissions.unwrap_or_else(|| self.collection.default_permissions());
         Document::create(self.collection.clone(), &path, source, required_permissions).await
     }
 

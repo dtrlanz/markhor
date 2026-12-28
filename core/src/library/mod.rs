@@ -64,7 +64,7 @@ pub enum AccessLibraryError {
     IsSidecar { path: PathBuf, source_path: PathBuf },
 
     #[error("Cannot read metadata in {path}: {reason}")]
-    InvalidSidecar { path: PathBuf, reason: String },
+    InvalidMetadata { path: PathBuf, reason: String },
 
     #[error("Both file names that could hold the metadata of {0} are taken")]
     SidecarNamesTaken(PathBuf),

@@ -58,8 +58,11 @@ pub(super) fn split(content: &str) -> (&str, &str) {
 ///
 /// Returns `None` if the block does not contain a valid mapping.
 pub(super) fn update(block: &str, fields: &[(Value, Option<Value>)]) -> Option<String> {
-    let Ok(Value::Mapping(current)) = parse(block) else {
-        return None;
+    let current = match parse(block) {
+        Ok(Value::Mapping(current)) => current,
+        // Only comments
+        Ok(Value::Null) => Mapping::new(),
+        _ => return None,
     };
     let mut expected = current.clone();
     let mut updated = block.to_string();
@@ -80,9 +83,20 @@ pub(super) fn update(block: &str, fields: &[(Value, Option<Value>)]) -> Option<S
         updated = replace_entry(&updated, key.as_str()?, &entry);
     }
 
+    let actual = parse(&updated);
+    if expected.is_empty() && !is_present(&actual) {
+        // Nothing is left. Without content, the fences would not count as a metadata block.
+        return Some(String::new());
+    }
+    let is_correct = match actual {
+        Ok(Value::Mapping(actual)) => actual == expected,
+        Ok(Value::Null) => expected.is_empty(),
+        _ => false,
+    };
+
     // Editing by line does not work for all of YAML. If it went wrong, write the block anew. This
     // loses the formatting but not the values.
-    if !matches!(parse(&updated), Ok(Value::Mapping(actual)) if actual == expected) {
+    if !is_correct {
         updated = format!("---\n{}---\n", to_yaml(&expected)?);
     }
     Some(updated)
@@ -193,6 +207,15 @@ mod tests {
             assert_eq!(metadata.get("key").unwrap(), "new", "{updated}");
             assert_eq!(metadata.get("a").unwrap(), 1, "{updated}");
         }
+    }
+
+    #[test]
+    fn update_removes_block_if_nothing_is_left() {
+        assert_eq!(set("---\na: b\n---\n\n", "a", None).unwrap(), "");
+        assert_eq!(
+            set("---\n# x\na: b\n---\n", "a", None).unwrap(),
+            "---\n# x\n---\n"
+        );
     }
 
     #[test]

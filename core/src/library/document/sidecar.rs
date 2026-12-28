@@ -100,7 +100,7 @@ fn is_same_source(a: &Path, b: &Path) -> bool {
 }
 
 fn invalid(path: &Path, reason: impl ToString) -> AccessLibraryError {
-    AccessLibraryError::InvalidSidecar {
+    AccessLibraryError::InvalidMetadata {
         path: path.to_path_buf(),
         reason: reason.to_string(),
     }
