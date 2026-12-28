@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::fs::{self, OpenOptions};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, instrument, trace, warn};
 use uuid::Uuid;
 
@@ -34,10 +34,29 @@ pub struct Document {
 
     /// Collection owning this document
     collection: Collection,
+
+    /// Loaded on first use, see [`Self::load_text`]
     text: tokio::sync::OnceCell<TextData>,
+    text_source: TextSource,
+
+    /// Must match the file on disk until the text is loaded. Code that modifies the metadata has to
+    /// load the text first.
     metadata: DocumentMetadata,
     metadata_hash: std::sync::OnceLock<HashValue>,
     cache: Cache,
+}
+
+/// Where the text of a document is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextSource {
+    /// The whole source file.
+    SourceFile,
+    /// The Markdown source file, excluding any metadata block.
+    MarkdownSourceFile,
+    /// The metadata file of a binary source, after the metadata block.
+    MetadataFile,
+    /// The document has no text.
+    None,
 }
 
 /// Errors that can occur when chunking a document's text.
@@ -45,6 +64,9 @@ pub struct Document {
 pub enum ChunkDocumentError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Library(#[from] AccessLibraryError),
 
     #[error(transparent)]
     Chunker(#[from] ChunkerError),
@@ -112,16 +134,22 @@ impl Document {
         std::iter::empty()
     }
 
+    /// Returns the text, loading it on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the text cannot be read, or [`AccessLibraryError::ChangedOnDisk`] if the
+    /// metadata has changed since the document was opened. The latter can be resolved by opening
+    /// the document again.
     pub async fn text(&self) -> Result<Text<'_>, AccessLibraryError> {
-        Ok(self
-            .text
-            .get_or_init(|| async { unimplemented!() })
-            .await
-            .view())
+        Ok(self.text.get_or_try_init(|| self.load_text()).await?.view())
     }
 
+    /// Returns the text for editing, loading it on first use. Fails like [`Self::text`].
     pub async fn text_mut(&mut self) -> Result<TextMut<'_>, AccessLibraryError> {
-        Ok(self.text.get_mut().unwrap().view_mut())
+        self.text().await?;
+        let text = self.text.get_mut().expect("text was just loaded");
+        Ok(text.view_mut())
     }
 
     /// Chunks the document text with `chunker` and returns the text with access to its chunks.
@@ -129,11 +157,7 @@ impl Document {
         &mut self,
         chunker: &Comp<dyn Chunker>,
     ) -> Result<Text<'_, &mut cache::ChunkCache>, ChunkDocumentError> {
-        let text = self
-            .text
-            .get_or_init(|| async { unimplemented!() })
-            .await
-            .view();
+        let text = self.text.get_or_try_init(|| self.load_text()).await?.view();
         let chunk_cache = self.cache.chunks(chunker.into()).await?;
         Ok(text.with_chunks(chunk_cache, chunker)?)
     }
@@ -305,11 +329,19 @@ impl Document {
         drop(file);
 
         let cache = Cache::new(&absolute_path, &collection).await;
+        let text_source = if metadata.source_is_markdown() {
+            TextSource::MarkdownSourceFile
+        } else if metadata.source_is_text() {
+            TextSource::SourceFile
+        } else {
+            TextSource::MetadataFile
+        };
 
         let mut doc = Self {
             absolute_path,
             collection,
             text: TextData::new().into(),
+            text_source,
             metadata,
             metadata_hash: Default::default(),
             cache,
@@ -338,6 +370,7 @@ impl Document {
         self.save().await
     }
 
+    /// Opens an existing document. Only its metadata is read; the text is loaded on first use.
     pub(crate) async fn open(
         collection: Collection,
         absolute_path: &Path,
@@ -355,153 +388,60 @@ impl Document {
             return Err(AccessLibraryError::NotInCollection(absolute_path));
         }
 
-        let metadata =
-            DocumentMetadata::from_path(&absolute_path, collection.default_permissions());
+        let (metadata, text_source) = resolve_metadata(&absolute_path, &collection).await?;
         let cache = Cache::new(&absolute_path, &collection).await;
 
-        let mut doc = Document {
+        Ok(Document {
             absolute_path,
             collection,
             text: Default::default(),
+            text_source,
             metadata,
             metadata_hash: Default::default(),
             cache,
-        };
-        doc.load().await?;
-        Ok(doc)
+        })
     }
 
+    /// Reads the text from disk.
+    ///
+    /// Fails if the metadata is no longer what it was when the document was opened. Otherwise, text
+    /// that has become restricted since then could be accessed under the old permissions.
     #[instrument(skip(self), level = "debug", err)]
-    async fn load(&mut self) -> Result<(), AccessLibraryError> {
-        let mut text_import = None;
+    async fn load_text(&self) -> Result<TextData, AccessLibraryError> {
+        let content = match self.text_source {
+            TextSource::SourceFile => Some(fs::read_to_string(&self.absolute_path).await?),
+            TextSource::MarkdownSourceFile => Some(read_markdown_text(&self.absolute_path).await?),
+            TextSource::MetadataFile => Some(read_markdown_text(&self.metadata_path()).await?)
+                .filter(|text| !text.trim_start().is_empty()),
+            TextSource::None => None,
+        };
 
-        if self.metadata.metadata_location == MetadataLocation::MetadataFile
-            || self.metadata.metadata_location == MetadataLocation::Unknown
+        // Check the metadata after reading the text, not before. This way, if permissions are
+        // tightened before restricted text is written, that text is never returned.
+        let (mut metadata, text_source) =
+            resolve_metadata(&self.absolute_path, &self.collection).await?;
+        if metadata.metadata_location == MetadataLocation::None
+            && self.metadata.metadata_location == MetadataLocation::None
         {
-            // Attempt to load metadata from metadata file
-            match read_markdown_file::<DocumentMetadataFile>(&self.metadata_path()).await {
-                Ok((text, Ok(file))) => {
-                    debug!(
-                        "Loaded metadata from metadata file {:?}",
-                        self.metadata_path()
-                    );
-                    if file.metadata_location == MetadataLocation::MetadataFile {
-                        let metadata = file.into_metadata(
-                            self.collection.default_permissions(),
-                            &self.metadata_path(),
-                        )?;
-                        if metadata.source_is_text() {
-                            // Source is text file. Ignore any text suffixed to metadata.
-                            if text.trim_end() != "" {
-                                warn!(
-                                    "Ignoring text content in metadata file {:?}.",
-                                    self.metadata_path()
-                                );
-                            }
-                        } else {
-                            // Source is not a text file. Use text suffixed to metadata if available.
-                            if text.trim_start() != "" {
-                                text_import = Some(text);
-                            }
-                        }
-                        self.metadata = metadata;
-                        self.metadata
-                            .metadata_location
-                            .update_unknown(MetadataLocation::MetadataFile);
-                    } else {
-                        warn!(
-                            "{:?} appears to be a metadata file and contains valid metadata, but does not declare metadata location as `metadata_location: metadata-file`; treating it as an independent file unrelated to {:?}",
-                            self.metadata_path(),
-                            self.path()
-                        );
-                    }
-                }
-                Ok((_, Err(e))) => {
-                    warn!(
-                        "{:?} does not contain valid metadata ({}); treating it as an independent file unrelated to {:?}",
-                        self.metadata_path(),
-                        e,
-                        self.path()
-                    );
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if self.metadata.metadata_location == MetadataLocation::MetadataFile {
-                        return Err(AccessLibraryError::MetadataLocation(
-                            MetadataLocation::MetadataFile,
-                            "Metadata file not found".into(),
-                        ));
-                    }
-                    // Metadata file not found, try source file
-                    debug!(
-                        "Metadata file not found for document {:?}, trying source file",
-                        self.absolute_path
-                    );
-                }
-                Err(e) => {
-                    return Err(AccessLibraryError::Io(e));
-                }
-            }
+            // Without stored metadata, the ID is generated anew each time.
+            metadata.id = self.metadata.id;
+        }
+        if metadata != self.metadata || text_source != self.text_source {
+            return Err(AccessLibraryError::ChangedOnDisk(
+                self.absolute_path.clone(),
+            ));
         }
 
-        if self.metadata.metadata_location == MetadataLocation::SourceFile
-            || self.metadata.metadata_location == MetadataLocation::Unknown
-                && self.metadata.source_is_markdown()
-        {
-            // Read text and metadata from source file
-            let (text, metadata_result) =
-                read_markdown_file::<DocumentMetadataFile>(&self.absolute_path).await?;
-            let metadata = match metadata_result {
-                Ok(file) => {
-                    file.into_metadata(self.collection.default_permissions(), &self.absolute_path)?
-                }
-                Err(e) => {
-                    if self.metadata.metadata_location == MetadataLocation::SourceFile {
-                        // Metadata was expected. Return error.
-                        return Err(AccessLibraryError::MetadataFormat(e));
-                    }
-                    // Not an error. Metadata blocks are not required.
-                    debug!(
-                        "Could not read metadata from source file {:?}: {}",
-                        self.absolute_path, e
-                    );
-                    // Create default metadata
-                    let mut metadata = DocumentMetadata::from_path(
-                        &self.absolute_path,
-                        self.collection.default_permissions(),
-                    );
-                    metadata.metadata_location = MetadataLocation::None;
-                    metadata
-                }
-            };
-            self.metadata = metadata;
-            text_import = Some(text);
-        } else {
-            self.metadata
-                .metadata_location
-                .update_unknown(MetadataLocation::None);
-            if self.metadata.source_is_text() {
-                // Read text from source file
-                let text = fs::read_to_string(&self.absolute_path).await?;
-                text_import = Some(text);
-            }
-        }
-
-        // The API is meant to support accessing only a document's metadata and loading everything
-        // else lazily. This is helpful when you're filtering documents by metadata and don't want
-        // to load more data than necessary.
-        // However, the current implementation still loads the text content and some of the cache
-        // immediately, so we're getting the worst of both worlds.
-        // TODO: Be lazy
         let mut text = TextData::new();
-        text.import(text_import.as_deref(), self.metadata.doc_parts.as_deref());
-        self.text = text.into();
-
-        Ok(())
+        text.import(content.as_deref(), self.metadata.doc_parts.as_deref());
+        Ok(text)
     }
 
     #[instrument(skip(self), fields(doc_path = %self.path().display()), err)]
     pub async fn save(&mut self) -> Result<(), AccessLibraryError> {
         info!("Saving document {:?}", self.absolute_path);
+        // Text that was never accessed is loaded here. This must happen before anything is written,
+        // so that a failure cannot overwrite the stored text.
         let mut doc_parts = self.metadata.doc_parts.clone();
         let text_export = self.text().await?.export(&mut doc_parts);
         self.metadata.doc_parts = doc_parts;
@@ -680,21 +620,117 @@ impl Restricted for Document {
     }
 }
 
-async fn read_markdown_file<T: DeserializeOwned>(
+/// Finds the metadata of the document at `path`, and where its text is stored. The text itself is
+/// not read.
+///
+/// Metadata is taken from the metadata file if there is one, then from the source file if that is
+/// Markdown. Failing that, it is inferred from the path and the collection.
+async fn resolve_metadata(
     path: &Path,
-) -> Result<(String, Result<T, serde_yaml_ng::Error>), std::io::Error> {
+    collection: &Collection,
+) -> Result<(DocumentMetadata, TextSource), AccessLibraryError> {
+    let default_permissions = collection.default_permissions();
+
+    let metadata_path = path.with_added_extension(METADATA_EXTENSION);
+    match read_metadata_header::<DocumentMetadataFile>(&metadata_path).await {
+        Ok(Ok(file)) if file.metadata_location == MetadataLocation::MetadataFile => {
+            debug!("Loaded metadata from metadata file {:?}", metadata_path);
+            let metadata = file.into_metadata(default_permissions, &metadata_path)?;
+            let text_source = if metadata.source_is_text() {
+                TextSource::SourceFile
+            } else {
+                TextSource::MetadataFile
+            };
+            return Ok((metadata, text_source));
+        }
+        Ok(Ok(_)) => {
+            warn!(
+                "{:?} appears to be a metadata file and contains valid metadata, but does not declare metadata location as `metadata_location: metadata-file`; treating it as an independent file unrelated to {:?}",
+                metadata_path, path
+            );
+        }
+        Ok(Err(e)) => {
+            warn!(
+                "{:?} does not contain valid metadata ({}); treating it as an independent file unrelated to {:?}",
+                metadata_path, e, path
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            debug!(
+                "Metadata file not found for document {:?}, trying source file",
+                path
+            );
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut inferred = DocumentMetadata::from_path(path, default_permissions);
+    inferred.metadata_location = MetadataLocation::None;
+
+    if inferred.source_is_markdown() {
+        let metadata = match read_metadata_header::<DocumentMetadataFile>(path).await? {
+            Ok(file) => file.into_metadata(default_permissions, path)?,
+            Err(e) => {
+                // Not an error. Metadata blocks are not required.
+                debug!("Could not read metadata from source file {:?}: {}", path, e);
+                inferred
+            }
+        };
+        return Ok((metadata, TextSource::MarkdownSourceFile));
+    }
+
+    let text_source = if inferred.source_is_text() {
+        TextSource::SourceFile
+    } else {
+        TextSource::None
+    };
+    Ok((inferred, text_source))
+}
+
+/// Reads a Markdown file, leaving out its metadata block.
+async fn read_markdown_text(path: &Path) -> Result<String, std::io::Error> {
     let content = fs::read_to_string(path).await?;
     let markdown = content.to_markdown(WITH_MILESTONES);
-    let metadata_result = markdown.metadata::<T>();
-    let text = String::from(markdown.skip_metadata().as_ref());
-    Ok((text, metadata_result))
+    Ok(markdown.skip_metadata().as_ref().to_string())
 }
 
 /// Reads the metadata block at the start of a Markdown file without reading the text after it.
+///
+/// This only looks for the end of the block. The Markdown parser decides whether the block is valid,
+/// and it is given the whole file if it rejects the part read so far. Otherwise, a disagreement
+/// between the two could cause the permissions in the block to be missed.
 async fn read_metadata_header<T: DeserializeOwned>(
-    _path: &Path,
+    path: &Path,
 ) -> Result<Result<T, serde_yaml_ng::Error>, std::io::Error> {
-    todo!("read up to the end of the metadata block")
+    let mut reader = BufReader::new(fs::File::open(path).await?);
+    let mut content = String::new();
+    let mut in_block = false;
+    loop {
+        let line_start = content.len();
+        if reader.read_line(&mut content).await? == 0 {
+            // End of file
+            return Ok(content.to_markdown(WITH_MILESTONES).metadata());
+        }
+        let line = &content[line_start..];
+
+        if in_block {
+            let line = line.trim_end_matches(['\r', '\n']).trim_end_matches(' ');
+            if line == "---" || line == "..." {
+                break;
+            }
+        } else if line.trim_start_matches('\u{feff}').starts_with("---") {
+            in_block = true;
+        } else if !line.trim().is_empty() {
+            // The text starts here, so there is no metadata block.
+            return Ok(content.to_markdown(WITH_MILESTONES).metadata());
+        }
+    }
+
+    if let Ok(metadata) = content.to_markdown(WITH_MILESTONES).metadata() {
+        return Ok(Ok(metadata));
+    }
+    reader.read_to_string(&mut content).await?;
+    Ok(content.to_markdown(WITH_MILESTONES).metadata())
 }
 
 async fn write_markdown_file<T: Serialize + ?Sized>(
@@ -722,14 +758,6 @@ pub enum MetadataLocation {
     None,
     Unknown, // Used temporarily when opening a document, then replaced with
              // the actual location
-}
-
-impl MetadataLocation {
-    fn update_unknown(&mut self, location: MetadataLocation) {
-        if *self == MetadataLocation::Unknown {
-            *self = location;
-        }
-    }
 }
 
 impl Default for MetadataLocation {
@@ -1211,6 +1239,8 @@ mod tests {
             .await
             .unwrap();
 
+        // Metadata may only be changed once the text is loaded
+        doc.text().await.unwrap();
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::SourceFile;
         // Set text
@@ -1244,6 +1274,8 @@ mod tests {
             .await
             .unwrap();
 
+        // Metadata may only be changed once the text is loaded
+        doc.text().await.unwrap();
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::MetadataFile;
         // Set text
@@ -1281,6 +1313,8 @@ mod tests {
             .await
             .unwrap();
 
+        // Metadata may only be changed once the text is loaded
+        doc.text().await.unwrap();
         // Set locations
         doc.metadata.metadata_location = MetadataLocation::MetadataFile;
         // Set text
@@ -1353,6 +1387,8 @@ mod tests {
             .unwrap();
 
         // Ensure metadata is saved
+        // Metadata may only be changed once the text is loaded
+        doc.text().await.unwrap();
         doc.metadata.metadata_location = MetadataLocation::SourceFile;
 
         // Set metadata to have multiple text parts
@@ -2006,6 +2042,8 @@ mod tests {
             .unwrap();
         assert_eq!(doc.metadata.metadata_location, MetadataLocation::None);
 
+        // Metadata may only be changed once the text is loaded
+        doc.text().await.unwrap();
         doc.metadata.required_permissions = Vec::new();
         doc.text.get_mut().unwrap().import(Some("changed"), None);
         let err = doc.save().await.unwrap_err();
@@ -2386,7 +2424,7 @@ two
             .await
             .unwrap();
 
-            let (_, full) = read_markdown_file(&dir.join("doc.md")).await.unwrap();
+            let full = contents.to_markdown(WITH_MILESTONES).metadata();
             assert_eq!(title(full).as_deref(), expected, "full: {contents:?}");
 
             let header = read_metadata_header(&dir.join("doc.md")).await.unwrap();

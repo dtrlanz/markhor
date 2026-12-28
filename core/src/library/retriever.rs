@@ -6,7 +6,7 @@ use std::{
 };
 
 use thiserror::Error;
-use tracing::{debug, instrument, trace};
+use tracing::{debug, error, instrument, trace};
 use uuid::Uuid;
 
 use crate::{
@@ -45,25 +45,30 @@ impl Retriever {
         let mut loaded_docs = Vec::new();
         let mut doc_map = HashMap::new();
         let mut doc_stream = scope.docs(&collection).await?;
-        while let Some(doc) = doc_stream.next_doc().await.unwrap() {
-            trace!(
-                "Found doc {} with hash {:?}",
-                doc.path().display(),
-                doc.doc_hash().await
-            );
+        while let Some(doc) = doc_stream.next_doc().await? {
+            let hash = match doc.doc_hash().await {
+                Ok(hash) => hash,
+                // Hashing loads the text. As when listing a folder, one unreadable file must not
+                // stop the others from being included.
+                Err(e) => {
+                    error!("Skipping {}: {e}", doc.path().display());
+                    continue;
+                }
+            };
+            trace!("Found doc {} with hash {:?}", doc.path().display(), hash);
             doc_map.insert(
                 *doc.id(),
-                IncludedDoc::OnDisk(doc.doc_hash().await?, doc.path().to_path_buf()),
+                IncludedDoc::OnDisk(hash, doc.path().to_path_buf()),
             );
-            loaded_docs.push(doc);
+            loaded_docs.push((doc, hash));
         }
 
-        let mut doc_ids = Vec::new();
-        for doc in &loaded_docs {
-            doc_ids.push((*doc.id(), doc.doc_hash().await?));
-        }
+        let doc_ids: Vec<_> = loaded_docs
+            .iter()
+            .map(|(doc, hash)| (*doc.id(), *hash))
+            .collect();
 
-        let view = match vector_store.select(doc_ids).await {
+        let view = match vector_store.select(doc_ids.iter().copied()).await {
             Ok(view) => {
                 debug!("All documents found in vector store");
                 view
@@ -71,12 +76,10 @@ impl Retriever {
             Err(missing_vec) => {
                 // Retrieve/generate vectors concurrently
                 let missing_set = missing_vec.into_iter().collect::<HashSet<_>>();
-                let mut doc_ids = Vec::new();
                 let (tx, rx) = tokio::sync::mpsc::channel(100);
                 let mut tasks = Vec::new();
-                for doc in loaded_docs {
-                    doc_ids.push((*doc.id(), doc.doc_hash().await?));
-                    if missing_set.contains(&(*doc.id(), doc.doc_hash().await?)) {
+                for (doc, hash) in loaded_docs {
+                    if missing_set.contains(&(*doc.id(), hash)) {
                         debug!(
                             "Doc {} is missing from vector store, generating vectors",
                             doc.path().display()
