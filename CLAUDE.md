@@ -17,7 +17,7 @@ cargo run -p markhor_chat_sim -- --seed 1 # chat UI against a scripted model, no
 
 - The `markhor` binary is in package `markhor_cli`. The `markhor` package is a library.
 - Tests marked `#[ignore]` in `extensions/` and `markhor/tests/` call live, paid APIs and need provider keys. Don't run them unless asked. The ignored tests in `core/src/dependencies/session.rs` await a dependency tracking redesign.
-- There is no CI and no lint or format config. `cargo clippy` currently stops at an existing error in `core/src/permissions/permission.rs` (derived `Hash` with manual `PartialEq`), and a few files are not `cargo fmt` clean. Neither is a regression.
+- There is no CI and no lint or format config. `cargo clippy --workspace --all-targets` passes but prints many existing warnings, and a few files are not `cargo fmt` clean.
 
 ## Workspace
 

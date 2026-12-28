@@ -1,4 +1,8 @@
-use std::{cmp::Ordering, collections::HashSet};
+use std::{
+    cmp::Ordering,
+    collections::HashSet,
+    hash::{Hash, Hasher},
+};
 
 /// Permission that can be used to control access to resources
 ///
@@ -6,7 +10,7 @@ use std::{cmp::Ordering, collections::HashSet};
 /// be accessed by actors with that permission or a higher one.
 ///
 /// See module-level documentation for more details.
-#[derive(Debug, Clone, Eq, Hash)]
+#[derive(Debug, Clone, Eq)]
 pub struct Permission {
     name: &'static str,
     resource_descr: Option<&'static str>,
@@ -102,6 +106,13 @@ impl Permission {
 impl PartialEq for Permission {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
+    }
+}
+
+// Must agree with `PartialEq`, which compares names only.
+impl Hash for Permission {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
     }
 }
 
