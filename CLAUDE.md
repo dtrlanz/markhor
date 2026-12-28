@@ -58,7 +58,7 @@ The version is set in the root `Cargo.toml`, both under `[workspace.package]` an
 - All metadata is optional and only what was chosen explicitly is stored. `DocumentMetadata` holds what is stored, while `Document::mime` and `permissions_required` fill in the defaults. Never change front matter or formatting beyond the fields that changed.
 - Markdown documents keep YAML metadata in the source file. Other formats use a Markdown sidecar: `foo.md` for `foo.pdf`, or `foo.pdf.md` if that name is taken. `sidecar_for: pdf` marks a file as a sidecar, and `text: source|sidecar` says which file holds the text (e.g. OCR output for a PDF is in the sidecar). Never modify or delete a `.md` file without checking that it is the document's own sidecar (`core/src/library/document/sidecar.rs`).
 - Text is split into parts, stored in the file as `<milestone unit="part" n="..."/>` markers.
-- `Document::chunked_text(&chunker)` re-chunks only changed parts and keeps embeddings for unchanged chunks. Caches are stored per chunker as `attachments/<document file name>/.<alias>.json`.
+- `Document::chunked_text(&chunker)` re-chunks the text if it has changed and keeps the embeddings of chunks whose text is still there. Caches are stored per chunker as `attachments/<document file name>/.<alias>.json`.
 
 **Chat** is built around `Group`, a shared message thread. `User` (wrapping a `ChatUi`) and `Agent` (wrapping a `ChatModel`) join as members and react to its events. `chat::Simple` connects one of each. Streaming, reasoning and tool-call events are defined but not yet emitted.
 
