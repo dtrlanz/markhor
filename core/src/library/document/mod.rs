@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -19,12 +20,12 @@ use crate::{
         ATTACHMENTS_DIR, AccessLibraryError, Collection, HashValue, Tag,
         document::{cache::Cache, sidecar::SidecarMetadata, text::TextData},
     },
-    markdown::{ToMarkdown, WITH_MILESTONES},
     permissions::{Permission, Restricted, normalize, permission_by_name},
 };
 
 mod cache;
 pub mod chunks;
+mod front_matter;
 mod sidecar;
 pub mod text;
 pub use sidecar::TextLocation;
@@ -45,7 +46,9 @@ pub struct Document {
     /// either has to load the text first.
     storage: Storage,
     metadata: DocumentMetadata,
-    metadata_hash: std::sync::OnceLock<HashValue>,
+    metadata_hash: OnceLock<HashValue>,
+    /// What is on disk, as far as we know. Not set until the text is loaded.
+    saved: OnceLock<SavedState>,
     cache: Cache,
 }
 
@@ -59,6 +62,14 @@ enum Storage {
     /// Not stored but inferred from the path and the collection. The text is in the source file if
     /// that is a text file, and otherwise there is none.
     Inferred,
+}
+
+/// The state of a document when it was last loaded or saved, used to save only what has changed.
+#[derive(Debug, Clone)]
+struct SavedState {
+    text: HashValue,
+    metadata: DocumentMetadata,
+    storage: Storage,
 }
 
 /// Errors that can occur when chunking a document's text.
@@ -341,6 +352,7 @@ impl Document {
             storage: Storage::Inferred,
             metadata,
             metadata_hash: Default::default(),
+            saved: Default::default(),
             cache,
         };
         let result = match written {
@@ -359,8 +371,17 @@ impl Document {
     async fn finish_create(&mut self) -> Result<(), AccessLibraryError> {
         if self.metadata.source_is_text() {
             let content = fs::read_to_string(&self.absolute_path).await?;
-            if !content.is_empty() {
-                self.text.get_mut().unwrap().import(Some(&content), None);
+            let mut text = content.as_str();
+            // Existing front matter is kept, and ours is added to it. If that is not possible
+            // because it is not a valid mapping, it becomes part of the text.
+            if is_markdown(&self.absolute_path)
+                && let (block, rest) = front_matter::split(&content)
+                && let Ok(Value::Mapping(_)) = front_matter::parse(block)
+            {
+                text = rest;
+            }
+            if !text.is_empty() {
+                self.text.get_mut().unwrap().import(Some(text), None);
             }
         }
         if is_markdown(&self.absolute_path) {
@@ -401,22 +422,47 @@ impl Document {
             return Err(AccessLibraryError::FileAlreadyExists(path.clone()));
         }
 
-        let mut doc_parts = self.metadata.doc_parts.clone();
-        let text_export = self.text().await?.export(&mut doc_parts);
-        self.metadata.doc_parts = doc_parts;
-
+        let text_export = self.export_text().await?;
         let path = sidecar::available_path(&self.absolute_path).await?;
         let storage = Storage::Sidecar {
             path: path.clone(),
             text,
         };
         let mut content = self.metadata_block(&storage)?;
-        if text == TextLocation::Sidecar {
-            content.push_str(&text_export.unwrap_or_default());
+        let mut saved_text = HashValue::from(&text_export.clone().unwrap_or_default());
+        match text {
+            TextLocation::Sidecar => content.push_str(&text_export.unwrap_or_default()),
+            // The source file is not written here, so changes to the text remain unsaved
+            TextLocation::Source => {
+                if let Some(saved) = self.saved.get() {
+                    saved_text = saved.text;
+                }
+            }
         }
         write_new_file(&path, content.as_bytes()).await?;
         self.storage = storage;
+        self.set_saved(saved_text);
         Ok(())
+    }
+
+    /// Returns the text as it is stored on disk and updates `doc_parts` accordingly.
+    async fn export_text(&mut self) -> Result<Option<String>, AccessLibraryError> {
+        let mut doc_parts = self.metadata.doc_parts.clone();
+        let export = self.text().await?.export(&mut doc_parts);
+        // Only its presence matters, so don't replace one value with another
+        if doc_parts.is_some() != self.metadata.doc_parts.is_some() {
+            self.metadata.doc_parts = doc_parts;
+        }
+        Ok(export)
+    }
+
+    /// Records that the current metadata and the text with the given hash are on disk.
+    fn set_saved(&mut self, text: HashValue) {
+        self.saved = OnceLock::from(SavedState {
+            text,
+            metadata: self.metadata.clone(),
+            storage: self.storage.clone(),
+        });
     }
 
     /// Opens an existing document. Only its metadata is read; the text is loaded on first use.
@@ -447,6 +493,7 @@ impl Document {
             storage,
             metadata,
             metadata_hash: Default::default(),
+            saved: Default::default(),
             cache,
         })
     }
@@ -492,51 +539,81 @@ impl Document {
 
         let mut text = TextData::new();
         text.import(content.as_deref(), self.metadata.doc_parts.as_deref());
+
+        let export = text.export(&mut self.metadata.doc_parts.clone());
+        // Remember what is on disk, so that `save` can tell what has changed. `set` only fails if
+        // there is a value already, which cannot be the case, since `saved` is never set before the
+        // text is loaded.
+        let _ = self.saved.set(SavedState {
+            text: HashValue::from(&export.unwrap_or_default()),
+            metadata: self.metadata.clone(),
+            storage: self.storage.clone(),
+        });
         Ok(text)
     }
 
+    /// Writes changes to disk.
+    ///
+    /// Files are left alone unless the text or metadata they hold has been changed through this
+    /// document. If only one of the two has, the other is kept as it is on disk. This includes any
+    /// front matter that is not ours.
     #[instrument(skip(self), fields(doc_path = %self.path().display()), err)]
     pub async fn save(&mut self) -> Result<(), AccessLibraryError> {
         info!("Saving document {:?}", self.absolute_path);
         // Text that was never accessed is loaded here. This must happen before anything is written,
         // so that a failure cannot overwrite the stored text.
-        let mut doc_parts = self.metadata.doc_parts.clone();
-        let text_export = self.text().await?.export(&mut doc_parts);
-        self.metadata.doc_parts = doc_parts;
-        // Save text and metadata to appropriate location
+        let text = self.export_text().await?.unwrap_or_default();
+        let text_hash = HashValue::from(&text);
+        let saved = self.saved.get();
+        let text_changed = saved.is_none_or(|saved| saved.text != text_hash);
+        let metadata_changed = saved
+            .is_none_or(|saved| saved.metadata != self.metadata || saved.storage != self.storage);
+
+        if text_changed || metadata_changed {
+            self.save_changes(&text, text_changed, metadata_changed)
+                .await?;
+            self.set_saved(text_hash);
+        }
+        self.cache.save().await?;
+        Ok(())
+    }
+
+    async fn save_changes(
+        &self,
+        text: &str,
+        text_changed: bool,
+        metadata_changed: bool,
+    ) -> Result<(), AccessLibraryError> {
+        let new_text = text_changed.then_some(text);
         match &self.storage {
             Storage::FrontMatter => {
-                debug!(
-                    "Saving text and metadata in source file for document {:?}",
-                    self.absolute_path
-                );
-                let mut output = self.metadata_block(&self.storage)?;
-                output.push_str(&text_export.unwrap_or_default());
-                fs::write(&self.absolute_path, output).await?;
+                debug!("Saving {:?}", self.absolute_path);
+                self.save_markdown(&self.absolute_path, new_text, metadata_changed)
+                    .await?;
             }
-            Storage::Sidecar { path, text } => {
-                debug!("Saving metadata in sidecar {:?}", path);
+            Storage::Sidecar {
+                path,
+                text: location,
+            } => {
+                debug!("Saving {:?} with sidecar {:?}", self.absolute_path, path);
                 let exists = fs::try_exists(path).await?;
                 if exists && !sidecar::belongs_to(path, &self.absolute_path).await? {
                     // Someone has put another file in its place
                     return Err(AccessLibraryError::ChangedOnDisk(path.clone()));
                 }
-                let mut content = self.metadata_block(&self.storage)?;
-                match text {
-                    TextLocation::Sidecar => content.push_str(&text_export.unwrap_or_default()),
-                    TextLocation::Source => {
-                        if exists {
-                            // Not part of the document, but someone may have added notes
-                            let old = fs::read_to_string(path).await?;
-                            content.push_str(after_metadata_block(&old));
-                        }
-                        fs::write(&self.absolute_path, text_export.unwrap_or_default()).await?;
+                match location {
+                    TextLocation::Sidecar => {
+                        // If the sidecar is gone, its text has to be written again
+                        let new_text = if exists { new_text } else { Some(text) };
+                        self.save_markdown(path, new_text, metadata_changed).await?;
                     }
-                }
-                if exists {
-                    fs::write(path, content).await?;
-                } else {
-                    write_new_file(path, content.as_bytes()).await?;
+                    TextLocation::Source => {
+                        if let Some(text) = new_text {
+                            fs::write(&self.absolute_path, text).await?;
+                        }
+                        // Any text in the sidecar is not ours, so it is never changed
+                        self.save_markdown(path, None, metadata_changed).await?;
+                    }
                 }
             }
             Storage::Inferred => {
@@ -547,12 +624,11 @@ impl Document {
                         self.absolute_path.clone(),
                     ));
                 }
-                if let Some(text) = text_export {
-                    if self.metadata.source_is_text() {
-                        debug!(
-                            "Saving text in source file for document {:?}",
-                            self.absolute_path
-                        );
+                if let Some(text) = new_text {
+                    if is_markdown(&self.absolute_path) {
+                        self.save_markdown(&self.absolute_path, Some(text), false)
+                            .await?;
+                    } else if self.metadata.source_is_text() {
                         fs::write(&self.absolute_path, text).await?;
                     } else {
                         warn!(
@@ -572,9 +648,90 @@ impl Document {
                 }
             }
         }
-
-        self.cache.save().await?;
         Ok(())
+    }
+
+    /// Updates the Markdown file at `path`, which is either the source file or the sidecar. Keeps
+    /// the text that is there if `new_text` is `None`, and the metadata unless `metadata_changed`.
+    async fn save_markdown(
+        &self,
+        path: &Path,
+        new_text: Option<&str>,
+        metadata_changed: bool,
+    ) -> Result<(), AccessLibraryError> {
+        let current = match fs::read_to_string(path).await {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let content = current.as_deref().unwrap_or_default();
+        let (block, old_text) = front_matter::split(content);
+        let metadata = front_matter::parse(block);
+
+        if path == self.absolute_path
+            && let Ok(metadata) = &metadata
+            && let Some(source_path) = sidecar::declared_source(path, metadata)?
+        {
+            return Err(AccessLibraryError::IsSidecar {
+                path: path.to_path_buf(),
+                source_path,
+            });
+        }
+
+        let creating = self.saved.get().is_none();
+        let block = if self.storage == Storage::Inferred {
+            block.to_string()
+        } else if !front_matter::is_present(&metadata)
+            || creating && !matches!(metadata, Ok(Value::Mapping(_)))
+        {
+            // When creating a document, unusable front matter is already part of its text
+            self.metadata_block(&self.storage)?
+        } else if metadata_changed {
+            front_matter::update(block, &self.changed_fields()?)
+                .ok_or_else(|| AccessLibraryError::ChangedOnDisk(path.to_path_buf()))?
+        } else {
+            block.to_string()
+        };
+
+        let mut updated = block;
+        let text = new_text.unwrap_or(old_text);
+        if !updated.is_empty() && !updated.ends_with('\n') && !text.is_empty() {
+            updated.push('\n');
+        }
+        updated.push_str(text);
+        if current.as_deref() != Some(updated.as_str()) {
+            fs::write(path, updated).await?;
+        }
+        Ok(())
+    }
+
+    /// Returns the metadata fields that have changed since the document was loaded or saved, with
+    /// their current values. If the metadata has not been stored in this place yet, returns all.
+    fn changed_fields(&self) -> Result<Vec<(Value, Option<Value>)>, serde_yaml_ng::Error> {
+        let to_mapping = |metadata: &DocumentMetadata| {
+            serde_yaml_ng::to_value(metadata)
+                .map(|value| value.as_mapping().cloned().unwrap_or_default())
+        };
+        let new = to_mapping(&self.metadata)?;
+        let old = match self.saved.get() {
+            Some(saved) if saved.storage == self.storage => to_mapping(&saved.metadata)?,
+            _ => {
+                let mut fields: Vec<_> = new.into_iter().map(|(k, v)| (k, Some(v))).collect();
+                if self.metadata.doc_parts.is_none() {
+                    fields.push(("doc_parts".into(), None));
+                }
+                return Ok(fields);
+            }
+        };
+        let removed = old
+            .keys()
+            .filter(|key| !new.contains_key(*key))
+            .map(|key| (key.clone(), None));
+        let changed = new
+            .iter()
+            .filter(|(key, value)| old.get(*key) != Some(value))
+            .map(|(key, value)| (key.clone(), Some(value.clone())));
+        Ok(removed.chain(changed).collect())
     }
 
     fn attachment_path_raw(&self, name: &str) -> PathBuf {
@@ -778,31 +935,7 @@ async fn resolve_metadata(
 /// Reads a Markdown file, leaving out its metadata block.
 async fn read_markdown_text(path: &Path) -> Result<String, std::io::Error> {
     let content = fs::read_to_string(path).await?;
-    let markdown = content.to_markdown(WITH_MILESTONES);
-    Ok(markdown.skip_metadata().as_ref().to_string())
-}
-
-fn is_opening_fence(line: &str) -> bool {
-    line.trim_start_matches('\u{feff}').starts_with("---")
-}
-
-fn is_closing_fence(line: &str) -> bool {
-    let line = line.trim_end_matches(['\r', '\n']).trim_end_matches(' ');
-    line == "---" || line == "..."
-}
-
-/// Returns everything after the metadata block, unchanged. `content` must have such a block.
-fn after_metadata_block(content: &str) -> &str {
-    let mut in_block = false;
-    let mut pos = 0;
-    for line in content.split_inclusive('\n') {
-        pos += line.len();
-        if in_block && is_closing_fence(line) {
-            break;
-        }
-        in_block |= is_opening_fence(line);
-    }
-    &content[pos..]
+    Ok(front_matter::split(&content).1.to_string())
 }
 
 /// Reads the metadata block at the start of a Markdown file without reading the text after it.
@@ -814,8 +947,6 @@ fn after_metadata_block(content: &str) -> &str {
 async fn read_metadata_header(
     path: &Path,
 ) -> Result<Result<Value, serde_yaml_ng::Error>, std::io::Error> {
-    let parse = |content: &str| content.to_markdown(WITH_MILESTONES).metadata::<Value>();
-
     let mut reader = BufReader::new(fs::File::open(path).await?);
     let mut content = String::new();
     let mut in_block = false;
@@ -823,26 +954,26 @@ async fn read_metadata_header(
         let line_start = content.len();
         if reader.read_line(&mut content).await? == 0 {
             // End of file
-            return Ok(parse(&content));
+            return Ok(front_matter::parse(&content));
         }
         let line = &content[line_start..];
 
         if in_block {
-            if is_closing_fence(line) {
+            if front_matter::is_closing_fence(line) {
                 break;
             }
-        } else if is_opening_fence(line) {
+        } else if front_matter::is_opening_fence(line) {
             in_block = true;
         } else if !line.trim().is_empty() {
             // The text starts here, so there is no metadata block.
-            return Ok(parse(&content));
+            return Ok(front_matter::parse(&content));
         }
     }
 
-    let metadata = parse(&content);
-    if matches!(&metadata, Ok(Value::Mapping(mapping)) if mapping.is_empty()) {
+    let metadata = front_matter::parse(&content);
+    if !front_matter::is_present(&metadata) {
         reader.read_to_string(&mut content).await?;
-        return Ok(parse(&content));
+        return Ok(front_matter::parse(&content));
     }
     Ok(metadata)
 }
@@ -954,8 +1085,8 @@ impl DocumentMetadataFile {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
             None => {
-                warn!(
-                    "Metadata for {:?} has no `required_permissions`; using the collection default. Saving the document will record it.",
+                debug!(
+                    "Metadata for {:?} has no `required_permissions`; using the collection default",
                     origin
                 );
                 default_permissions.to_vec()
@@ -1025,6 +1156,7 @@ mod tests {
     use crate::extension::TryIntoComp;
     use crate::library::document::text::PartData;
     use crate::library::fs_test_utils::{TempTree, fs_tree};
+    use crate::markdown::{ToMarkdown, WITH_MILESTONES};
     use crate::permissions::{ON_DEVICE, PUBLIC};
     use crate::{chunking::test_chunker::FixedSizeChunkerExtension, embedding::Embedding};
 
@@ -1986,7 +2118,7 @@ mod tests {
             .unwrap();
         assert_eq!(doc.permissions_required(), &[ON_DEVICE]);
 
-        // The next save records the default explicitly, so a reopened document stays restricted.
+        // The document stays restricted after saving.
         doc.save().await.unwrap();
         let reopened = Document::open(collection, &dir.join("doc.md"))
             .await
@@ -2802,5 +2934,265 @@ hello",
 
         doc.discard(&[]).await;
         assert_eq!(read_file(&dir, "foo.md").await, "my note");
+    }
+
+    // Saving Markdown without unexpected changes
+
+    /// A Markdown file that was not created by Markhor. The quotes, comment, inline list, blank line
+    /// and link definition would all be lost if the file were parsed and written anew.
+    const NOTE_WITH_FOREIGN_FRONT_MATTER: &str = "---
+title: \"My note\" # quoted
+tags: [a, b]
+---
+
+[link]: https://example.com
+
+# Heading
+";
+
+    /// Opens and saves a document with the given contents. Returns the contents afterwards.
+    async fn save_unchanged(contents: &str) -> String {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => contents,
+        })
+        .await
+        .unwrap();
+        open_doc(&dir, "doc.md").await.save().await.unwrap();
+        read_file(&dir, "doc.md").await
+    }
+
+    /// Replaces the first `from` in the first text part with `to`.
+    async fn edit_text(doc: &mut Document, from: &str, to: &str) {
+        let mut text = doc.text_mut().await.unwrap();
+        let mut part = text.parts_mut().next().unwrap();
+        assert!(part.content().contains(from));
+        *part.content_mut() = part.content().replacen(from, to, 1);
+    }
+
+    #[tokio::test]
+    async fn saving_without_changes_keeps_foreign_front_matter() {
+        assert_eq!(
+            save_unchanged(NOTE_WITH_FOREIGN_FRONT_MATTER).await,
+            NOTE_WITH_FOREIGN_FRONT_MATTER
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_without_changes_keeps_broken_front_matter() {
+        let contents = "---\ntitle: a: b\n---\ntext\n";
+        assert_eq!(save_unchanged(contents).await, contents);
+    }
+
+    #[tokio::test]
+    async fn saving_without_changes_keeps_formatting_of_own_front_matter() {
+        let contents = "---\r\ntags: [a, b] # comment\r\nrequired_permissions: [public]\r\nmime: 'text/markdown'\r\nid: 123e4567-e89b-12d3-a456-426614174000\r\n---\r\n\r\ntext\r\n";
+        assert_eq!(save_unchanged(contents).await, contents);
+    }
+
+    #[tokio::test]
+    async fn saving_without_changes_does_not_add_metadata() {
+        let contents =
+            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\n---\ntext";
+        assert_eq!(save_unchanged(contents).await, contents);
+    }
+
+    #[tokio::test]
+    async fn saving_without_changes_keeps_formatting_of_sidecar() {
+        let sidecar = "---
+# scanned on Monday
+required_permissions: [public]
+text: sidecar
+sidecar_for: pdf
+mime: application/pdf
+id: 123e4567-e89b-12d3-a456-426614174000
+---
+
+text
+";
+        let dir = TempTree::new(fs_tree! {
+            "doc.pdf" => PDF,
+            "doc.md" => sidecar,
+        })
+        .await
+        .unwrap();
+        open_doc(&dir, "doc.pdf").await.save().await.unwrap();
+        assert_eq!(read_file(&dir, "doc.md").await, sidecar);
+    }
+
+    #[tokio::test]
+    async fn saving_without_changes_keeps_edits_made_elsewhere() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "old") },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+        doc.text().await.unwrap();
+
+        let edited = markdown_file("on-device", "new");
+        dir.add(fs_tree! {
+            "doc.md" => { edited.clone() },
+        })
+        .await
+        .unwrap();
+        doc.save().await.unwrap();
+        assert_eq!(read_file(&dir, "doc.md").await, edited);
+    }
+
+    #[tokio::test]
+    async fn text_after_front_matter_includes_link_definitions() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => NOTE_WITH_FOREIGN_FRONT_MATTER,
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "doc.md").await;
+        assert_eq!(
+            read_text(&doc).await.as_deref(),
+            Some("[link]: https://example.com\n\n# Heading\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn editing_text_keeps_front_matter() {
+        for contents in [
+            NOTE_WITH_FOREIGN_FRONT_MATTER,
+            "---\ntitle: a: b\n---\n\n# Heading\n",
+            "---\r\nid: 123e4567-e89b-12d3-a456-426614174000\r\nmime: text/markdown\r\ntags: [a, b]\r\n---\r\n\r\n# Heading\r\n",
+        ] {
+            let dir = TempTree::new(fs_tree! {
+                "doc.md" => contents,
+            })
+            .await
+            .unwrap();
+            let mut doc = open_doc(&dir, "doc.md").await;
+            edit_text(&mut doc, "# Heading", "# Title").await;
+            doc.save().await.unwrap();
+            assert_eq!(
+                read_file(&dir, "doc.md").await,
+                contents.replace("# Heading", "# Title")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn editing_text_keeps_permissions_tightened_elsewhere() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "old") },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+        edit_text(&mut doc, "old", "new").await;
+
+        dir.add(fs_tree! {
+            "doc.md" => { markdown_file("on-device", "old") },
+        })
+        .await
+        .unwrap();
+        doc.save().await.unwrap();
+        assert_eq!(
+            read_file(&dir, "doc.md").await,
+            markdown_file("on-device", "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_metadata_is_updated_in_place() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "---
+# note to self
+id: 123e4567-e89b-12d3-a456-426614174000
+mime: text/markdown
+required_permissions:
+- public
+
+tags: [a, b] # mine
+---
+
+text",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+        doc.text().await.unwrap();
+        doc.metadata.required_permissions = vec![ON_DEVICE];
+        doc.save().await.unwrap();
+
+        assert_eq!(
+            read_file(&dir, "doc.md").await,
+            "---
+# note to self
+id: 123e4567-e89b-12d3-a456-426614174000
+mime: text/markdown
+required_permissions:
+- on-device
+
+tags: [a, b] # mine
+---
+
+text"
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_a_text_part_to_own_markdown_can_be_reopened() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "one") },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+        doc.text_mut().await.unwrap().push_part("2", "two");
+        doc.save().await.unwrap();
+
+        let reopened = open_doc(&dir, "doc.md").await;
+        let text = reopened.text().await.unwrap();
+        let parts: Vec<_> = text.parts().map(|p| p.content()).collect();
+        assert_eq!(parts, ["one", "two"]);
+        assert_eq!(reopened.permissions_required(), &[PUBLIC]);
+    }
+
+    #[tokio::test]
+    async fn creating_from_markdown_merges_front_matter() {
+        let dir = TempTree::new(fs_tree! {}).await.unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let doc = Document::create(
+            collection,
+            &dir.join("doc.md"),
+            NewSource::Bytes(NOTE_WITH_FOREIGN_FRONT_MATTER.as_bytes()),
+            &[PUBLIC],
+        )
+        .await
+        .unwrap();
+
+        let content = read_file(&dir, "doc.md").await;
+        assert!(content.starts_with("---\ntitle: \"My note\" # quoted\ntags: [a, b]\n"));
+        assert!(content.ends_with("\n---\n\n[link]: https://example.com\n\n# Heading\n"));
+        assert_eq!(content.matches("---\n").count(), 2);
+
+        let reopened = open_doc(&dir, "doc.md").await;
+        assert_eq!(reopened.id(), doc.id());
+        assert_eq!(reopened.permissions_required(), &[PUBLIC]);
+        assert_eq!(read_text(&reopened).await, read_text(&doc).await);
+    }
+
+    #[tokio::test]
+    async fn creating_from_markdown_keeps_unusable_front_matter_as_text() {
+        for contents in [
+            "---\ntitle: a: b\n---\ntext\n",
+            "---\n# only a comment\n---\ntext\n",
+        ] {
+            let dir = TempTree::new(fs_tree! {}).await.unwrap();
+            let collection = Collection::open(&dir).await.unwrap();
+            let source = NewSource::Bytes(contents.as_bytes());
+            let doc = Document::create(collection, &dir.join("doc.md"), source, &[])
+                .await
+                .unwrap();
+
+            let reopened = open_doc(&dir, "doc.md").await;
+            assert_eq!(reopened.id(), doc.id());
+            assert_eq!(read_text(&reopened).await.as_deref(), Some(contents));
+        }
     }
 }
