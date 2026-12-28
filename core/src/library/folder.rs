@@ -1,11 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use tokio::fs::{self, ReadDir};
 use tracing::{debug, error, instrument, warn};
 
-use crate::library::{
-    ATTACHMENTS_DIR, AccessLibraryError, COLLECTION_CONFIG_DIR, Document, NewSource, document,
-};
+use crate::library::{AccessLibraryError, COLLECTION_CONFIG_DIR, Document, NewSource, document};
 use crate::permissions::Permission;
 
 use super::Collection;
@@ -52,13 +53,20 @@ impl Folder {
     }
 
     /// Returns a stream over the entries in this folder. Each entry is either a Folder or a
-    /// Document. Directories holding attachments and caches or the collection's configuration are
-    /// left out.
+    /// Document, with documents first. The collection's config directory is left out, and so are
+    /// the attachments of the documents in this folder.
     pub async fn read(&self) -> Result<Read, std::io::Error> {
+        self.read_except(HashSet::new()).await
+    }
+
+    /// Like [`Self::read`], but also leaves out the directories in `attachments`.
+    async fn read_except(&self, attachments: HashSet<PathBuf>) -> Result<Read, std::io::Error> {
         let read_dir = fs::read_dir(&self.absolute_path).await?;
         Ok(Read {
             collection: self.collection.clone(),
             read_dir,
+            folders: Vec::new(),
+            attachments,
         })
     }
 
@@ -120,6 +128,15 @@ impl Folder {
         name: impl AsRef<str>,
     ) -> Result<(), AccessLibraryError> {
         document::check_new_document(&self.absolute_path.join(name.as_ref())).await
+    }
+
+    /// Fails if there would be no place for the attachments of a new document named `name`, because
+    /// all names that their directory could have are taken.
+    pub async fn check_new_attachments(
+        &self,
+        name: impl AsRef<str>,
+    ) -> Result<(), AccessLibraryError> {
+        document::check_new_attachments(&self.absolute_path.join(name.as_ref())).await
     }
 
     /// Opens the folder with the specified name.
@@ -186,51 +203,54 @@ async fn open_folder(
 pub struct Read {
     collection: Collection,
     read_dir: ReadDir,
+    /// Directories found so far. They are returned after all documents, since any of the documents
+    /// may name one as its attachments directory.
+    folders: Vec<PathBuf>,
+    /// Directories to leave out, because a document read so far, or one in a parent folder, keeps
+    /// its attachments there.
+    attachments: HashSet<PathBuf>,
 }
 
 impl Read {
     pub async fn next_entry(&mut self) -> Result<Option<ReadEntry>, AccessLibraryError> {
-        loop {
-            match self.read_dir.next_entry().await? {
-                Some(entry) => {
-                    let path = entry.path();
-                    let metadata = entry.metadata().await?;
-                    let entry = if metadata.is_dir() {
-                        let name = entry.file_name();
-                        if name == ATTACHMENTS_DIR || name == COLLECTION_CONFIG_DIR {
-                            continue;
-                        }
-                        let folder = open_folder(path, self.collection.clone()).await?;
-                        ReadEntry::Folder(folder)
-                    } else if metadata.is_file() {
-                        let document = match Document::open(self.collection.clone(), &path).await {
-                            Ok(document) => document,
-                            Err(AccessLibraryError::IsSidecar { path, source_path }) => {
-                                if !fs::try_exists(&source_path).await? {
-                                    warn!(
-                                        "Skipping {}: it holds the metadata of {}, which is missing",
-                                        path.display(),
-                                        source_path.display()
-                                    );
-                                }
-                                continue;
-                            }
-                            // A bad file must not stop the listing of its siblings.
-                            Err(e) => {
-                                error!("Skipping {}: {e}", path.display());
-                                continue;
-                            }
-                        };
-                        ReadEntry::Document(document)
-                    } else {
-                        // Ignore other types of entries (symlinks, etc.)
-                        continue;
-                    };
-                    return Ok(Some(entry));
+        while let Some(entry) = self.read_dir.next_entry().await? {
+            let path = entry.path();
+            let metadata = entry.metadata().await?;
+            if metadata.is_dir() {
+                if entry.file_name() != COLLECTION_CONFIG_DIR {
+                    self.folders.push(path);
                 }
-                None => return Ok(None),
+                continue;
+            }
+            if !metadata.is_file() {
+                // Ignore other types of entries (symlinks, etc.)
+                continue;
+            }
+            match Document::open(self.collection.clone(), &path).await {
+                Ok(document) => {
+                    self.attachments.extend(document.attachments_dir());
+                    return Ok(Some(ReadEntry::Document(document)));
+                }
+                Err(AccessLibraryError::IsSidecar { path, source_path }) => {
+                    if !fs::try_exists(&source_path).await? {
+                        warn!(
+                            "Skipping {}: it holds the metadata of {}, which is missing",
+                            path.display(),
+                            source_path.display()
+                        );
+                    }
+                }
+                // A bad file must not stop the listing of its siblings.
+                Err(e) => error!("Skipping {}: {e}", path.display()),
             }
         }
+        while let Some(path) = self.folders.pop() {
+            if !self.attachments.contains(&path) {
+                let folder = open_folder(path, self.collection.clone()).await?;
+                return Ok(Some(ReadEntry::Folder(folder)));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn into_vec(mut self) -> Result<Vec<ReadEntry>, AccessLibraryError> {
@@ -259,7 +279,9 @@ impl ReadRecursive {
             match read.next_entry().await? {
                 Some(entry) => match entry {
                     ReadEntry::Folder(folder) => {
-                        let read = folder.read().await?;
+                        // A document's attachments can be more than one level below it
+                        let attachments = read.attachments.clone();
+                        let read = folder.read_except(attachments).await?;
                         self.vec.push(read);
                     }
                     ReadEntry::Document(document) => {
@@ -285,8 +307,8 @@ impl ReadRecursive {
 
 #[cfg(test)]
 mod tests {
+    use crate::library::COLLECTION_CONFIG_DIR;
     use crate::library::fs_test_utils::{TempTree, fs_tree};
-    use crate::library::{ATTACHMENTS_DIR, COLLECTION_CONFIG_DIR};
 
     use super::*;
 
@@ -339,48 +361,112 @@ mod tests {
         assert_eq!(paths, ["foo.pdf", "note.md", "note.pdf"]);
     }
 
-    #[tokio::test]
-    async fn listing_skips_attachments_and_config() {
-        let dir = TempTree::new(fs_tree! {
-            COLLECTION_CONFIG_DIR => {
-                "collection.yaml" => "created: 2024-01-01T00:00:00Z\nlast_modified: 2024-01-01T00:00:00Z\n",
-            },
-            "doc.md" => "hello",
-            ATTACHMENTS_DIR => {
-                "doc.md" => {
-                    "image.png" => b"png",
-                    ".chunker.json" => "{}",
-                },
-            },
-            "child" => {
-                "nested.md" => "hello",
-                ATTACHMENTS_DIR => {
-                    "nested.md" => {
-                        "image.png" => b"png",
-                    },
-                },
-            },
-        })
-        .await
-        .unwrap();
-        let root = Collection::open(&dir).await.unwrap().root();
-
-        let entries = root.read().await.unwrap().into_vec().await.unwrap();
+    /// The paths of everything `read` returns, sorted.
+    async fn entry_paths(folder: &Folder) -> Vec<String> {
+        let entries = folder.read().await.unwrap().into_vec().await.unwrap();
         let mut paths: Vec<_> = entries
             .iter()
             .map(|entry| match entry {
                 ReadEntry::Folder(folder) => folder.path(),
                 ReadEntry::Document(doc) => doc.path(),
             })
+            .map(|path| path.to_str().unwrap().replace('\\', "/"))
             .collect();
         paths.sort();
-        assert_eq!(paths, [Path::new("child"), Path::new("doc.md")]);
+        paths
+    }
 
-        let read = root.read_recursive().await.unwrap();
+    /// The paths of all documents `read_recursive` returns, sorted.
+    async fn document_paths(folder: &Folder) -> Vec<String> {
+        let read = folder.read_recursive().await.unwrap();
         let docs = read.into_vec().await.unwrap();
-        let mut names: Vec<_> = docs.iter().map(|doc| doc.name()).collect();
-        names.sort();
-        assert_eq!(names, ["doc", "nested"]);
+        let mut paths: Vec<_> = docs
+            .iter()
+            .map(|doc| doc.path().to_str().unwrap().replace('\\', "/"))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[tokio::test]
+    async fn listing_skips_config() {
+        let dir = TempTree::new(fs_tree! {
+            COLLECTION_CONFIG_DIR => {
+                "collection.yaml" => "created: 2024-01-01T00:00:00Z\nlast_modified: 2024-01-01T00:00:00Z\n",
+            },
+            "doc.md" => "hello",
+        })
+        .await
+        .unwrap();
+        let root = Collection::open(&dir).await.unwrap().root();
+        assert_eq!(entry_paths(&root).await, ["doc.md"]);
+        assert_eq!(document_paths(&root).await, ["doc.md"]);
+    }
+
+    #[tokio::test]
+    async fn listing_skips_attachments_of_documents() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\nattachments: a_files\n---\nhello",
+            "a_files" => {
+                "image.png" => b"png",
+            },
+            "scan.pdf" => b"%PDF",
+            "scan.md" => "---\nsidecar_for: pdf\ntext: sidecar\nattachments: z_files\n---\n",
+            "z_files" => {
+                "image.png" => b"png",
+            },
+            "child" => {
+                "nested.md" => "hello",
+            },
+        })
+        .await
+        .unwrap();
+        let root = Collection::open(&dir).await.unwrap().root();
+        assert_eq!(entry_paths(&root).await, ["child", "note.md", "scan.pdf"]);
+        assert_eq!(
+            document_paths(&root).await,
+            ["child/nested.md", "note.md", "scan.pdf"]
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_skips_attachments_further_down() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\nattachments: attachments/note\n---\nhello",
+            "attachments" => {
+                "note" => {
+                    "image.png" => b"png",
+                },
+                "own.md" => "hello",
+            },
+        })
+        .await
+        .unwrap();
+        let root = Collection::open(&dir).await.unwrap().root();
+        assert_eq!(
+            document_paths(&root).await,
+            ["attachments/own.md", "note.md"]
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_includes_folders_that_only_look_like_attachments() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "hello",
+            "note_files" => {
+                "own.md" => "hello",
+            },
+            "attachments" => {
+                "own.md" => "hello",
+            },
+        })
+        .await
+        .unwrap();
+        let root = Collection::open(&dir).await.unwrap().root();
+        assert_eq!(
+            document_paths(&root).await,
+            ["attachments/own.md", "note.md", "note_files/own.md"]
+        );
     }
 
     #[tokio::test]

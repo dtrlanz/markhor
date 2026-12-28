@@ -1,5 +1,5 @@
 use mime::Mime;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,18 +10,19 @@ use std::{
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tracing::{debug, info, instrument, trace, warn};
+use tracing::{debug, info, instrument, warn};
 
 use crate::{
     chunking::{Chunker, ChunkerError},
     extension::{Comp, Id},
     library::{
-        ATTACHMENTS_DIR, AccessLibraryError, Collection, HashValue, Tag,
+        AccessLibraryError, Collection, HashValue, Tag,
         document::{cache::Cache, sidecar::SidecarMetadata, text::TextData},
     },
     permissions::{Permission, Restricted, normalize, permission_by_name},
 };
 
+mod attachments;
 mod cache;
 pub mod chunks;
 mod front_matter;
@@ -281,53 +282,6 @@ impl Document {
             }
         });
         Ok(self.text().await?.hash() ^ *md_hash)
-    }
-
-    fn read_cache_file<T: DeserializeOwned>(
-        &self,
-        name: &str,
-    ) -> impl Future<Output = Result<Option<T>, AccessLibraryError>> + use<T> {
-        let cache_path = self.attachment_path_raw(name);
-        // Use async block instead of async fn to avoid capturing lifetime of `&self`
-        async move {
-            match fs::read_to_string(&cache_path).await {
-                Ok(content) => serde_yaml_ng::from_str(&content).map_err(|e| {
-                    warn!("Failed to parse cache file: {:?}", cache_path.file_name());
-                    AccessLibraryError::MetadataFormat(e)
-                }),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    debug!("Cache file not found {:?}", cache_path.file_name());
-                    Ok(None)
-                }
-                Err(e) => {
-                    warn!("Failed to read cache file: {:?}", cache_path.file_name());
-                    Err(e.into())
-                }
-            }
-        }
-    }
-
-    #[instrument(skip(self, data), level = "debug", err)]
-    async fn write_cache_file<T: Serialize + ?Sized>(
-        &self,
-        name: &str,
-        data: &T,
-    ) -> Result<(), AccessLibraryError> {
-        let cache_path = self.attachment_path_raw(name);
-        debug!("Writing cache file {:?}", cache_path);
-        let content = serde_yaml_ng::to_string(data)?;
-        trace!("Serialized content length: {} bytes", content.len());
-        // Ensure directory exists
-        fs::create_dir_all(cache_path.parent().unwrap()).await?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(cache_path)
-            .await?;
-        file.write_all(content.as_bytes()).await?;
-        trace!("Finished writing cache file");
-        Ok(())
     }
 
     /// Creates a new document, writing its source file to `path`.
@@ -863,58 +817,73 @@ impl Document {
         Ok(fields)
     }
 
-    fn attachment_path_raw(&self, name: &str) -> PathBuf {
-        //     .../collection/doc.md
-        self.absolute_path
-            // .../collection/attachments
-            .with_file_name(ATTACHMENTS_DIR)
-            // .../collection/attachments/doc.md
-            .join(self.absolute_path.file_name().unwrap())
-            // .../collection/attachments/doc.md/attachment_name
-            .join(name)
-    }
-
-    fn attachment_path_escaped(&self, name: &str) -> PathBuf {
-        assert_ne!(name, "", "Attachment name cannot be empty");
-        let mut path = self.attachment_path_raw(name);
-        let file_name = path.file_name().unwrap().to_str().unwrap();
-        // Leading dots are reserved, since caches used to be stored here
-        if file_name.starts_with(".") {
-            // Escape with additional dot
-            path.set_file_name(format!(".{}", file_name));
-        }
-        path
+    /// Absolute path to the directory holding the attachments of this document, if it has any.
+    pub(crate) fn attachments_dir(&self) -> Option<PathBuf> {
+        let dir = self.metadata.attachments.as_deref()?;
+        Some(attachments::absolute_dir(&self.absolute_path, dir))
     }
 
     /// Writes `data` as an attachment of this document. Returns the attachment's path relative to
     /// the directory containing the document.
+    ///
+    /// The first attachment creates a directory next to the document and records it in the metadata,
+    /// so the document has to be saved afterwards. A document that has no place for metadata is given
+    /// a sidecar.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not a plain file name, or if both names the directory could have
+    /// are taken.
     pub async fn write_attachment(
-        &self,
+        &mut self,
         name: &str,
         data: &[u8],
     ) -> Result<PathBuf, AccessLibraryError> {
-        let path = self.attachment_path_escaped(name);
-        fs::create_dir_all(path.parent().unwrap()).await?;
+        if !attachments::is_valid_name(name) {
+            return Err(AccessLibraryError::InvalidAttachmentName(name.to_string()));
+        }
+        let attachments_dir = match self.attachments_dir() {
+            Some(dir) => {
+                fs::create_dir_all(&dir).await?;
+                dir
+            }
+            None => {
+                // The text must be loaded before the metadata is changed
+                self.text().await?;
+                if self.storage == Storage::None {
+                    let text = if is_text(&self.mime()) {
+                        TextLocation::Source
+                    } else {
+                        TextLocation::Sidecar
+                    };
+                    self.create_sidecar(text).await?;
+                }
+                let dir = attachments::create_dir(&self.absolute_path).await?;
+                let absolute_dir = attachments::absolute_dir(&self.absolute_path, &dir);
+                self.metadata.attachments = Some(dir);
+                absolute_dir
+            }
+        };
+        let path = attachments_dir.join(name);
         fs::write(&path, data).await?;
-        let dir = self.absolute_path.parent().unwrap();
-        Ok(path.strip_prefix(dir).unwrap().to_path_buf())
+        let parent = self.absolute_path.parent().unwrap();
+        Ok(path.strip_prefix(parent).unwrap().to_path_buf())
     }
 
     /// Removes the document, its sidecar, and the given attachments, as left by a failed
-    /// import. Directories are removed only when empty, so unrelated files are never deleted.
+    /// import. The attachments directory is removed only when empty, so unrelated files are never
+    /// deleted.
     ///
     /// `attachments` are paths relative to the directory containing the document, as returned by
     /// [`write_attachment`](Self::write_attachment).
     pub async fn discard(&self, attachments: &[PathBuf]) {
-        let dir = self.absolute_path.parent().unwrap();
+        let parent = self.absolute_path.parent().unwrap();
         for rel in attachments {
-            let path = dir.join(rel);
-            let _ = fs::remove_file(&path).await;
-            if let Some(parent) = path.parent() {
-                let _ = fs::remove_dir(parent).await;
-            }
+            let _ = fs::remove_file(parent.join(rel)).await;
         }
-        let _ = fs::remove_dir(dir.join(ATTACHMENTS_DIR)).await;
+        if let Some(dir) = self.attachments_dir() {
+            let _ = fs::remove_dir(dir).await;
+        }
         self.remove_files().await;
     }
 
@@ -929,24 +898,6 @@ impl Document {
             let _ = fs::remove_file(path).await;
         }
         let _ = fs::remove_file(&self.absolute_path).await;
-    }
-
-    fn attachment_name(&self, path: &Path) -> Option<String> {
-        let mut file_name = path
-            .strip_prefix(self.attachment_path_raw(""))
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-
-        if !file_name.starts_with("..") {
-            file_name.remove(0); // Unescape leading dot
-            Some(file_name)
-        } else if file_name.starts_with(".") {
-            None // Cache file, not an attachment
-        } else {
-            Some(file_name)
-        }
     }
 }
 
@@ -995,6 +946,11 @@ pub(super) async fn check_new_document(path: &Path) -> Result<(), AccessLibraryE
         sidecar::available_path(path).await?;
     }
     Ok(())
+}
+
+/// Fails unless there is a name available for the attachments directory of a new document at `path`.
+pub(super) async fn check_new_attachments(path: &Path) -> Result<(), AccessLibraryError> {
+    attachments::check_available(path).await
 }
 
 /// Writes a file that must not exist yet. Leaves nothing behind on failure.
@@ -1142,6 +1098,10 @@ pub struct DocumentMetadata {
     pub mime: Option<Mime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_parts: Option<String>,
+    /// The directory holding the document's attachments, relative to the one containing the
+    /// document. Always below it, with `/` as the separator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<String>,
     /// If `None`, the collection default applies. An empty list means unrestricted.
     #[serde(
         serialize_with = "permission_names::serialize",
@@ -1179,6 +1139,18 @@ impl DocumentMetadata {
             ignore("doc_parts", &e);
             None
         });
+        let attachments = serde_yaml_ng::from_value::<Option<String>>(take("attachments"))
+            .unwrap_or_else(|e| {
+                ignore("attachments", &e);
+                None
+            })
+            .filter(|dir| {
+                let is_valid = attachments::is_valid_dir(dir);
+                if !is_valid {
+                    ignore("attachments", &"not a directory below the document's own");
+                }
+                is_valid
+            });
         let required_permissions =
             serde_yaml_ng::from_value::<Option<Vec<String>>>(take("required_permissions"))
                 .map_err(|e| AccessLibraryError::InvalidMetadata {
@@ -1202,6 +1174,7 @@ impl DocumentMetadata {
         Ok(Self {
             mime,
             doc_parts,
+            attachments,
             required_permissions,
             other_fields: fields,
         })
@@ -1686,7 +1659,6 @@ mod tests {
         );
         let saved: cache::ChunkCache = serde_json::from_str(&read_file(&dir, &path).await).unwrap();
         assert!(saved.is_for(&id));
-        assert!(!dir.join("folder").join(ATTACHMENTS_DIR).exists());
     }
 
     #[tokio::test]
@@ -3830,5 +3802,132 @@ text"
             read_file(&dir, "note.md").await,
             contents.replace("public", "on-device")
         );
+    }
+
+    // Attachments
+
+    #[tokio::test]
+    async fn attachments_directory_is_recorded_in_metadata() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\ntitle: x # comment\n---\ntext",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        let a = doc.write_attachment("a.png", b"a").await.unwrap();
+        let b = doc.write_attachment("b.png", b"b").await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
+
+        assert_eq!(a, Path::new("note_files").join("a.png"));
+        assert_eq!(b, Path::new("note_files").join("b.png"));
+        assert_eq!(read_file(&dir, "note_files/a.png").await, "a");
+        assert_eq!(
+            read_file(&dir, "note.md").await,
+            "---\ntitle: x # comment\nattachments: note_files\n---\ntext"
+        );
+
+        // The same directory is used after reopening
+        let mut doc = open_doc(&dir, "note.md").await;
+        doc.write_attachment("c.png", b"c").await.unwrap();
+        assert_eq!(read_file(&dir, "note_files/c.png").await, "c");
+    }
+
+    #[tokio::test]
+    async fn attachments_are_never_written_to_an_unclaimed_directory() {
+        let dir = TempTree::new(fs_tree! {
+            "foo.pdf" => "%PDF",
+            "foo.md" => "---\nsidecar_for: pdf\ntext: sidecar\n---\n",
+            "foo_files" => {
+                "a.png" => "theirs",
+            },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "foo.pdf").await;
+        doc.write_attachment("a.png", b"ours").await.unwrap();
+        assert_eq!(read_file(&dir, "foo_files/a.png").await, "theirs");
+        assert_eq!(read_file(&dir, "foo.pdf_files/a.png").await, "ours");
+
+        // Now both names are taken. The first document was not saved, so neither is claimed.
+        let mut doc = open_doc(&dir, "foo.pdf").await;
+        let result = doc.write_attachment("a.png", b"ours").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::AttachmentNamesTaken(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachments_can_be_in_another_directory_named_in_the_metadata() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\nattachments: attachments/note\n---\ntext",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        doc.write_attachment("a.png", b"a").await.unwrap();
+        assert_eq!(read_file(&dir, "attachments/note/a.png").await, "a");
+    }
+
+    #[tokio::test]
+    async fn attachments_cannot_be_written_outside_of_their_directory() {
+        let dir = TempTree::new(fs_tree! {
+            "folder" => {
+                "note.md" => "---\nattachments: ../elsewhere\n---\ntext",
+            },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "folder/note.md").await;
+        for name in ["", "..", "../a.png", "x/../../a.png", "x\\a.png"] {
+            let result = doc.write_attachment(name, b"a").await;
+            assert!(
+                matches!(result, Err(AccessLibraryError::InvalidAttachmentName(_))),
+                "{name}: {result:?}"
+            );
+        }
+        doc.write_attachment("a.png", b"a").await.unwrap();
+        assert!(!dir.join("elsewhere").exists());
+        assert_eq!(read_file(&dir, "folder/note_files/a.png").await, "a");
+    }
+
+    #[tokio::test]
+    async fn attachment_gives_text_file_a_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "page.txt" => "text",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "page.txt").await;
+        doc.write_attachment("a.png", b"a").await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(read_file(&dir, "page.txt").await, "text");
+        assert_eq!(
+            read_file(&dir, "page.md").await,
+            "---\nsidecar_for: txt\ntext: source\nattachments: page_files\n---\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_removes_attachments_and_their_directory() {
+        let dir = TempTree::new(fs_tree! {}).await.unwrap();
+        let mut doc = create_doc(&dir, "foo.pdf").await.unwrap();
+        let image = doc.write_attachment("img.png", b"img").await.unwrap();
+        assert!(dir.join("foo_files/img.png").exists());
+
+        doc.discard(&[image]).await;
+        assert!(!dir.join("foo_files").exists());
+    }
+
+    #[tokio::test]
+    async fn discard_keeps_other_files_in_attachments_directory() {
+        let dir = TempTree::new(fs_tree! {}).await.unwrap();
+        let mut doc = create_doc(&dir, "foo.pdf").await.unwrap();
+        let image = doc.write_attachment("img.png", b"img").await.unwrap();
+        write_file(&dir, "foo_files/other.png", "theirs").await;
+
+        doc.discard(&[image]).await;
+        assert!(!dir.join("foo_files/img.png").exists());
+        assert_eq!(read_file(&dir, "foo_files/other.png").await, "theirs");
     }
 }

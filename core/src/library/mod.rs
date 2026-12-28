@@ -31,7 +31,6 @@ pub use scope::{PrelimFilter, Scope};
 pub use tag::Tag;
 
 const SIDECAR_EXTENSION: &str = "md";
-const ATTACHMENTS_DIR: &str = "attachments";
 const COLLECTION_CONFIG_DIR: &str = ".markhor";
 /// Inside the config directory. Everything in it can be rebuilt.
 const CACHE_DIR: &str = "cache";
@@ -71,6 +70,12 @@ pub enum AccessLibraryError {
 
     #[error("Both file names that could hold the metadata of {0} are taken")]
     SidecarNamesTaken(PathBuf),
+
+    #[error("Both directory names that could hold the attachments of {0} are taken")]
+    AttachmentNamesTaken(PathBuf),
+
+    #[error("Attachment name {0:?} is not a plain file name")]
+    InvalidAttachmentName(String),
 
     #[error("Cannot create a separate metadata file for {0}: {1}")]
     SidecarNotSupported(PathBuf, &'static str),

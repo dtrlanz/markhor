@@ -47,7 +47,7 @@ Dependency direction: `cli` and `cli/sim` and `markhor` → `markhor_extensions`
 
 **Library model.** `core/src/library/` is the on-disk knowledge base:
 - A collection is a directory with a `.markhor/` config dir (`COLLECTION_CONFIG_DIR` in `library/mod.rs`). `Collection::open(path)` opens exactly that directory and returns `InCollection` if it sits inside one. `Folder::open(path)` walks up to the containing collection. Nested collections are rejected (`find_collection_descendant`, `library/collection.rs`).
-- Documents are Markdown files with YAML metadata. Derived data goes to `attachments/<document file name>/` (`ATTACHMENTS_DIR`), with one `.<chunker alias>.json` chunk cache per chunker (`library/document/cache/`).
+- Documents are Markdown files with YAML metadata. The `attachments` field names the directory holding a document's attachments (`library/document/attachments.rs`). Derived data goes to `.markhor/cache/<document path>/`, with one `<chunker alias>.json` chunk cache per chunker (`library/document/cache/`).
 - Chunks are cached per chunker ID, so changing a chunker invalidates only its own cache.
 
 **Error handling.** Core uses `thiserror` enums (`MarkhorError` in `core/src/lib.rs`, plus per-module errors such as `ResolveDependencyError`, `InitExtensionError`, `AccessLibraryError`). The CLI uses `anyhow` at the top level.

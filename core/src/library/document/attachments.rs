@@ -1,0 +1,107 @@
+//! Attachments are files that belong to a document, such as the images in its text. They are stored
+//! in a directory next to the document, which its metadata names.
+//!
+//! The directory of `foo.pdf` is `foo_files`, or `foo.pdf_files` if that name was taken. Only the
+//! metadata decides whether a directory holds attachments, since people may use such names for their
+//! own files.
+
+use std::path::{Component, Path, PathBuf};
+
+use tokio::fs;
+
+use crate::library::AccessLibraryError;
+
+const DIR_SUFFIX: &str = "_files";
+
+/// The names a new attachments directory of `source` may have, in order of preference. There are at
+/// most two.
+fn candidates(source: &Path) -> Vec<String> {
+    let names = [source.file_stem(), source.file_name()];
+    let mut candidates: Vec<_> = names
+        .into_iter()
+        .flatten()
+        .map(|name| format!("{}{DIR_SUFFIX}", name.to_string_lossy()))
+        .collect();
+    // Both are the same if the source has no extension
+    candidates.dedup();
+    candidates
+}
+
+/// Creates a directory for the attachments of `source`. Returns its name.
+///
+/// Never uses a directory that exists already, since it may be someone's own.
+pub(super) async fn create_dir(source: &Path) -> Result<String, AccessLibraryError> {
+    for name in candidates(source) {
+        match fs::create_dir(source.with_file_name(&name)).await {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(AccessLibraryError::AttachmentNamesTaken(
+        source.to_path_buf(),
+    ))
+}
+
+/// Fails if [`create_dir`] would find no available name.
+pub(super) async fn check_available(source: &Path) -> Result<(), AccessLibraryError> {
+    for name in candidates(source) {
+        if !fs::try_exists(source.with_file_name(name)).await? {
+            return Ok(());
+        }
+    }
+    Err(AccessLibraryError::AttachmentNamesTaken(
+        source.to_path_buf(),
+    ))
+}
+
+/// Whether `dir`, as stored in the metadata, is below the directory of the document. Components are
+/// separated by `/` on all platforms.
+pub(super) fn is_valid_dir(dir: &str) -> bool {
+    !dir.is_empty() && dir.split('/').all(is_valid_name)
+}
+
+/// Whether `name` is a plain file name, which cannot lead to another directory.
+pub(super) fn is_valid_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    let is_normal = matches!(components.next(), Some(Component::Normal(c)) if c == name);
+    is_normal && components.next().is_none() && !name.contains(['/', '\\', ':'])
+}
+
+/// The absolute path of `dir`, which must be valid, for the document at `source`.
+pub(super) fn absolute_dir(source: &Path, dir: &str) -> PathBuf {
+    let mut path = source.to_path_buf();
+    path.pop();
+    path.extend(dir.split('/'));
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directories_outside_of_the_documents_own_are_invalid() {
+        for dir in ["foo_files", "attachments/foo", "my files", ".hidden"] {
+            assert!(is_valid_dir(dir), "{dir}");
+        }
+        for dir in [
+            "",
+            ".",
+            "..",
+            "/",
+            "/foo",
+            "foo/",
+            "./foo",
+            "../foo",
+            "foo/../..",
+            "a//b",
+            "a\\b",
+            "C:",
+            "C:foo",
+            "C:/foo",
+        ] {
+            assert!(!is_valid_dir(dir), "{dir}");
+        }
+    }
+}

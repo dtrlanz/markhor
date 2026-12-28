@@ -80,10 +80,11 @@ folder.
 
 On success the path of the new document, relative to the collection, is printed.
 The recognized text and metadata of `scan.pdf` are stored next to it in `scan.md`,
-or in `scan.pdf.md` if that name is taken.
+or in `scan.pdf.md` if that name is taken. Images are stored in `scan_files`, or in
+`scan.pdf_files` if that name is taken.
 
-An existing document with the same name is an error, and so is having no file name
-left for the metadata. In either case nothing is changed.
+An existing document with the same name is an error, and so is having no name left for
+the metadata or the images. In any of these cases nothing is changed.
 
 ## Logging
 

@@ -87,6 +87,9 @@ pub async fn import(
         .check_new_document(&name)
         .await
         .map_err(create_error)?;
+    if options.ocr.include_images {
+        folder.check_new_attachments(&name).await?;
+    }
 
     let (output, original) = match input {
         OcrInput::Path(path) => {
@@ -259,7 +262,7 @@ mod tests {
     use super::*;
 
     // Mirror the layout constants used by `markhor_core::library`.
-    const ATTACHMENTS_DIR: &str = "attachments";
+    const ATTACHMENTS_DIR: &str = "scan_files";
     const SIDECAR_EXTENSION: &str = "md";
 
     /// Returns fixed pages for any document, or fails if `fail` is set.
@@ -646,14 +649,16 @@ mod tests {
     #[tokio::test]
     async fn failed_attachment_write_removes_the_imported_document() {
         let (_collection_dir, collection) = collection().await;
-        // A file named `attachments` makes the attachment directory impossible to create.
-        std::fs::write(collection.path().join(ATTACHMENTS_DIR), "not a directory").unwrap();
         let (_src_dir, src) = source("scan.png", b"png-bytes");
+        // The first image is stored, but the second has a name that would lead elsewhere.
         let model = FixedOcr {
             pages: vec![OcrPage {
                 index: 0,
-                markdown: "![img-0.jpeg](img-0.jpeg)".into(),
-                images: vec![image("img-0.jpeg", b"jpeg-bytes")],
+                markdown: "text".into(),
+                images: vec![
+                    image("img-0.jpeg", b"jpeg-bytes"),
+                    image("/../../img-1.jpeg", b"jpeg-bytes"),
+                ],
             }],
             fail: false,
         };
@@ -666,19 +671,42 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, ImportError::Library(_)), "{err}");
-
-        assert!(!collection.path().join("scan.png").exists());
         assert!(
-            !collection
-                .path()
-                .join("scan.png")
-                .with_extension(SIDECAR_EXTENSION)
-                .exists()
+            matches!(
+                err,
+                ImportError::Library(AccessLibraryError::InvalidAttachmentName(_))
+            ),
+            "{err}"
         );
-        assert_eq!(
-            std::fs::read_to_string(collection.path().join(ATTACHMENTS_DIR)).unwrap(),
-            "not a directory"
+        assert_eq!(std::fs::read_dir(collection.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ocr_is_not_run_if_images_cannot_be_stored() {
+        let (_collection_dir, collection) = collection().await;
+        std::fs::create_dir(collection.path().join("scan_files")).unwrap();
+        std::fs::create_dir(collection.path().join("scan.png_files")).unwrap();
+        let (_src_dir, src) = source("scan.png", b"png-bytes");
+        // If this model were called, the error would be `ImportError::Ocr`.
+        let model = FixedOcr {
+            pages: vec![],
+            fail: true,
+        };
+
+        let err = import(
+            &collection.root(),
+            OcrInput::Path(src),
+            &model,
+            &with_images(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::Library(AccessLibraryError::AttachmentNamesTaken(_))
+            ),
+            "{err}"
         );
     }
 
