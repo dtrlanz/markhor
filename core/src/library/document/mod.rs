@@ -68,11 +68,51 @@ struct LoadedText {
     saved: SavedState,
 }
 
-/// The state of a document when it was last loaded or saved, used to save only what has changed.
+/// The state of a document when it was last loaded or saved, used to save only what has changed and
+/// to detect changes made by others.
 #[derive(Debug, Clone)]
 struct SavedState {
+    /// Hash of the text as we would write it, which can differ in form from `text_on_disk`.
     text: HashValue,
+    /// Hash of the text in the file. If others change the file, this stays the same until we
+    /// overwrite their text.
+    text_on_disk: HashValue,
     metadata: DocumentMetadata,
+}
+
+/// What [`Document::save`] does if the text was changed both through the document and on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnTextConflict {
+    /// Return [`AccessLibraryError::TextConflict`] without writing anything.
+    Fail,
+    /// Replace the text on disk. This does not extend to metadata, except for `doc_parts`, which
+    /// describes the text.
+    Overwrite,
+}
+
+/// Which changes to save, and how.
+#[derive(Debug, Clone, Copy)]
+struct Changes {
+    text: bool,
+    metadata: bool,
+    on_text_conflict: OnTextConflict,
+}
+
+/// The new content of a file, prepared before anything is written.
+struct FileUpdate<'a> {
+    path: &'a Path,
+    content: String,
+    /// Whether the content differs from what is on disk.
+    needed: bool,
+}
+
+impl FileUpdate<'_> {
+    async fn write(&self) -> Result<(), std::io::Error> {
+        if self.needed {
+            fs::write(self.path, &self.content).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Errors that can occur when chunking a document's text.
@@ -386,7 +426,7 @@ impl Document {
             doc.metadata.required_permissions = Some(normalize(permissions));
         }
         if is_markdown(absolute_path) {
-            doc.save().await?;
+            doc.save(OnTextConflict::Fail).await?;
         } else if !is_text(&doc.mime()) {
             // Needed in any case, since there is no other place for text
             doc.create_sidecar(TextLocation::Sidecar).await?;
@@ -431,17 +471,19 @@ impl Document {
             text,
         };
         let mut content = self.metadata_block(&storage)?;
-        let mut saved_text = HashValue::from(&text_export.clone().unwrap_or_default());
-        match text {
-            TextLocation::Sidecar => content.push_str(&text_export.unwrap_or_default()),
-            // The source file is not written here, so changes to the text remain unsaved
-            TextLocation::Source => {
-                saved_text = self.saved().text;
+        let (text_hash, text_on_disk) = match text {
+            TextLocation::Sidecar => {
+                let text = text_export.unwrap_or_default();
+                content.push_str(&text);
+                let on_disk = HashValue::from(front_matter::split(&content).1);
+                (HashValue::from(&text), on_disk)
             }
-        }
+            // The source file is not written here, so changes to the text remain unsaved
+            TextLocation::Source => (self.saved().text, self.saved().text_on_disk),
+        };
         write_new_file(&path, content.as_bytes()).await?;
         self.storage = storage;
-        self.set_saved(saved_text);
+        self.set_saved(text_hash, text_on_disk);
         Ok(())
     }
 
@@ -462,11 +504,12 @@ impl Document {
         &text.saved
     }
 
-    /// Records that the current metadata and the text with the given hash are on disk. The text
+    /// Records that the current metadata and the text with the given hashes are on disk. The text
     /// must have been loaded.
-    fn set_saved(&mut self, text: HashValue) {
+    fn set_saved(&mut self, text: HashValue, text_on_disk: HashValue) {
         let saved = SavedState {
             text,
+            text_on_disk,
             metadata: self.metadata.clone(),
         };
         let text = self.text.get_mut().expect("text should have been loaded");
@@ -526,6 +569,7 @@ impl Document {
             }
             Storage::None => String::new(),
         };
+        let text_on_disk = HashValue::from(&content);
         // An empty file has no text parts, so that any part can be added to it
         let content = Some(content).filter(|text| !text.is_empty());
 
@@ -543,6 +587,7 @@ impl Document {
         let export = current.export(&mut self.metadata.doc_parts.clone());
         let saved = SavedState {
             text: HashValue::from(&export.unwrap_or_default()),
+            text_on_disk,
             metadata: self.metadata.clone(),
         };
         Ok(LoadedText { current, saved })
@@ -553,63 +598,81 @@ impl Document {
     /// Files are left alone unless the text or metadata they hold has been changed through this
     /// document. If only one of the two has, the other is kept as it is on disk. This includes any
     /// front matter that is not ours.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is written if others have changed the same thing on disk since it was loaded:
+    /// - If the text was changed on both sides, `on_text_conflict` decides whether this is an error.
+    /// - If the same metadata field was, this always returns
+    ///   [`AccessLibraryError::MetadataConflict`]. Agreeing to overwrite text must not, for example,
+    ///   undo a restriction. To resolve the conflict, open the document again.
+    ///
+    /// Changes made while this method is running may go unnoticed.
     #[instrument(skip(self), fields(doc_path = %self.path().display()), err)]
-    pub async fn save(&mut self) -> Result<(), AccessLibraryError> {
+    pub async fn save(
+        &mut self,
+        on_text_conflict: OnTextConflict,
+    ) -> Result<(), AccessLibraryError> {
         info!("Saving document {:?}", self.absolute_path);
         // Text that was never accessed is loaded here. This must happen before anything is written,
         // so that a failure cannot overwrite the stored text.
         let text = self.export_text().await?.unwrap_or_default();
         let text_hash = HashValue::from(&text);
         let saved = self.saved();
-        let text_changed = saved.text != text_hash;
-        let metadata_changed = saved.metadata != self.metadata;
+        let changes = Changes {
+            text: saved.text != text_hash,
+            metadata: saved.metadata != self.metadata,
+            on_text_conflict,
+        };
 
-        if text_changed || metadata_changed {
-            self.save_changes(&text, text_changed, metadata_changed)
-                .await?;
-            self.set_saved(text_hash);
+        if changes.text || changes.metadata {
+            let text_on_disk = self.save_changes(&text, changes).await?;
+            self.set_saved(text_hash, text_on_disk);
         }
         self.cache.save().await?;
         Ok(())
     }
 
+    /// Returns the new value of [`SavedState::text_on_disk`].
     async fn save_changes(
         &self,
         text: &str,
-        text_changed: bool,
-        metadata_changed: bool,
-    ) -> Result<(), AccessLibraryError> {
-        let new_text = text_changed.then_some(text);
+        changes: Changes,
+    ) -> Result<HashValue, AccessLibraryError> {
+        let mut text_on_disk = self.saved().text_on_disk;
         match &self.storage {
-            Storage::FrontMatter => {
-                debug!("Saving {:?}", self.absolute_path);
-                self.save_markdown(&self.absolute_path, new_text, metadata_changed)
-                    .await?;
+            Storage::FrontMatter
+            | Storage::Sidecar {
+                text: TextLocation::Sidecar,
+                ..
+            } => {
+                let path = match &self.storage {
+                    Storage::Sidecar { path, .. } => path,
+                    _ => &self.absolute_path,
+                };
+                debug!("Saving {:?} in {:?}", self.absolute_path, path);
+                let exists = fs::try_exists(path).await?;
+                let update = self.update_markdown(path, Some(text), changes).await?;
+                update.write().await?;
+                // If the file was gone, its text has been written again
+                if changes.text || !exists {
+                    text_on_disk = HashValue::from(front_matter::split(&update.content).1);
+                }
             }
             Storage::Sidecar {
                 path,
-                text: location,
+                text: TextLocation::Source,
             } => {
                 debug!("Saving {:?} with sidecar {:?}", self.absolute_path, path);
-                let exists = fs::try_exists(path).await?;
-                if exists && !sidecar::belongs_to(path, &self.absolute_path).await? {
-                    // Someone has put another file in its place
-                    return Err(AccessLibraryError::ChangedOnDisk(path.clone()));
+                // Prepare both before writing either. Any text in the sidecar is not ours, so it is
+                // never changed.
+                let sidecar = self.update_markdown(path, None, changes).await?;
+                if changes.text {
+                    let source = self.update_source(text, changes).await?;
+                    source.write().await?;
+                    text_on_disk = HashValue::from(text);
                 }
-                match location {
-                    TextLocation::Sidecar => {
-                        // If the sidecar is gone, its text has to be written again
-                        let new_text = if exists { new_text } else { Some(text) };
-                        self.save_markdown(path, new_text, metadata_changed).await?;
-                    }
-                    TextLocation::Source => {
-                        if let Some(text) = new_text {
-                            fs::write(&self.absolute_path, text).await?;
-                        }
-                        // Any text in the sidecar is not ours, so it is never changed
-                        self.save_markdown(path, None, metadata_changed).await?;
-                    }
-                }
+                sidecar.write().await?;
             }
             Storage::None => {
                 if self.metadata.required_permissions.is_some() {
@@ -619,9 +682,11 @@ impl Document {
                         self.absolute_path.clone(),
                     ));
                 }
-                if let Some(text) = new_text {
+                if changes.text {
                     if is_text(&self.mime()) {
-                        fs::write(&self.absolute_path, text).await?;
+                        let source = self.update_source(text, changes).await?;
+                        source.write().await?;
+                        text_on_disk = HashValue::from(text);
                     } else {
                         warn!(
                             "Text will not be saved for document {:?} because the source is not a text file and there is no sidecar.",
@@ -637,24 +702,48 @@ impl Document {
                 }
             }
         }
-        Ok(())
+        Ok(text_on_disk)
     }
 
-    /// Updates the Markdown file at `path`, which is either the source file or the sidecar. Keeps
-    /// the text that is there if `new_text` is `None`, and the metadata unless `metadata_changed`.
-    async fn save_markdown(
+    /// Prepares writing `text` to the source file, which must not be Markdown.
+    async fn update_source(
         &self,
-        path: &Path,
-        new_text: Option<&str>,
-        metadata_changed: bool,
-    ) -> Result<(), AccessLibraryError> {
-        let current = match fs::read_to_string(path).await {
-            Ok(content) => Some(content),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+        text: &str,
+        changes: Changes,
+    ) -> Result<FileUpdate<'_>, AccessLibraryError> {
+        if changes.on_text_conflict == OnTextConflict::Fail
+            && let Some(current) = read_if_exists(&self.absolute_path).await?
+        {
+            self.check_text_conflict(&self.absolute_path, &current, text)?;
+        }
+        Ok(FileUpdate {
+            path: &self.absolute_path,
+            content: text.to_string(),
+            needed: true,
+        })
+    }
+
+    /// Prepares an update of the Markdown file at `path`, which is either the source file or the
+    /// sidecar. Pass `None` for `text` if the document's text is not stored there.
+    async fn update_markdown<'a>(
+        &self,
+        path: &'a Path,
+        text: Option<&str>,
+        changes: Changes,
+    ) -> Result<FileUpdate<'a>, AccessLibraryError> {
+        let Some(current) = read_if_exists(path).await? else {
+            // The file is gone, so write everything
+            return Ok(FileUpdate {
+                path,
+                content: self.metadata_block(&self.storage)? + text.unwrap_or_default(),
+                needed: true,
+            });
         };
-        let content = current.as_deref().unwrap_or_default();
-        let (block, old_text) = front_matter::split(content);
+        if path != self.absolute_path && !sidecar::belongs_to(path, &self.absolute_path).await? {
+            // Someone has put another file in its place
+            return Err(AccessLibraryError::ChangedOnDisk(path.to_path_buf()));
+        }
+        let (block, current_text) = front_matter::split(&current);
         let metadata = front_matter::parse(block);
 
         if path == self.absolute_path
@@ -667,49 +756,111 @@ impl Document {
             });
         }
 
-        let block = if !front_matter::is_present(&metadata) {
-            self.metadata_block(&self.storage)?
-        } else if metadata_changed {
-            front_matter::update(block, &self.changed_fields()?).ok_or_else(|| {
-                AccessLibraryError::InvalidMetadata {
+        let new_text = text.filter(|_| changes.text);
+        let fields = match metadata {
+            Ok(metadata) => {
+                let on_disk = DocumentMetadata::from_yaml(metadata, path)?;
+                self.fields_to_save(&on_disk, path, new_text.is_some())?
+            }
+            Err(_) if changes.metadata => {
+                return Err(AccessLibraryError::InvalidMetadata {
                     path: path.to_path_buf(),
                     reason: "cannot add to front matter that is not valid".into(),
+                });
+            }
+            Err(_) => Vec::new(),
+        };
+        let mut content = if fields.is_empty() {
+            block.to_string()
+        } else {
+            front_matter::update(block, &fields).ok_or_else(|| {
+                AccessLibraryError::InvalidMetadata {
+                    path: path.to_path_buf(),
+                    reason: "cannot add to front matter that is not a mapping".into(),
                 }
             })?
-        } else {
-            block.to_string()
         };
 
-        let mut updated = block;
-        let text = new_text.unwrap_or(old_text);
-        if !updated.is_empty() && !updated.ends_with('\n') && !text.is_empty() {
-            updated.push('\n');
+        let text = new_text.unwrap_or(current_text);
+        if !content.is_empty() && !content.ends_with('\n') && !text.is_empty() {
+            content.push('\n');
         }
-        updated.push_str(text);
-        if current.as_deref() != Some(updated.as_str()) {
-            fs::write(path, updated).await?;
+        content.push_str(text);
+
+        if new_text.is_some() && changes.on_text_conflict == OnTextConflict::Fail {
+            // Compare with the text as it would be read back
+            self.check_text_conflict(path, current_text, front_matter::split(&content).1)?;
+        }
+        Ok(FileUpdate {
+            path,
+            needed: content != current,
+            content,
+        })
+    }
+
+    /// Fails if replacing the `current` text in the file at `path` would undo someone's changes.
+    fn check_text_conflict(
+        &self,
+        path: &Path,
+        current: &str,
+        new: &str,
+    ) -> Result<(), AccessLibraryError> {
+        if current != new && HashValue::from(current) != self.saved().text_on_disk {
+            return Err(AccessLibraryError::TextConflict(path.to_path_buf()));
         }
         Ok(())
     }
 
-    /// Returns the metadata fields that have changed since the document was loaded or saved, with
-    /// their current values.
-    fn changed_fields(&self) -> Result<Vec<(Value, Option<Value>)>, serde_yaml_ng::Error> {
+    /// Returns the metadata fields that have to be written, with their current values. `on_disk` is
+    /// what the file at `path` holds now.
+    ///
+    /// Fails if any of the fields was changed on disk since the document was loaded or saved.
+    fn fields_to_save(
+        &self,
+        on_disk: &DocumentMetadata,
+        path: &Path,
+        text_is_written: bool,
+    ) -> Result<Vec<(Value, Option<Value>)>, AccessLibraryError> {
         let to_mapping = |metadata: &DocumentMetadata| {
             serde_yaml_ng::to_value(metadata)
                 .map(|value| value.as_mapping().cloned().unwrap_or_default())
         };
         let new = to_mapping(&self.metadata)?;
-        let old = to_mapping(&self.saved().metadata)?;
-        let removed = old
-            .keys()
-            .filter(|key| !new.contains_key(*key))
-            .map(|key| (key.clone(), None));
-        let changed = new
-            .iter()
-            .filter(|(key, value)| old.get(*key) != Some(value))
-            .map(|(key, value)| (key.clone(), Some(value.clone())));
-        Ok(removed.chain(changed).collect())
+        let saved = to_mapping(&self.saved().metadata)?;
+        let current = to_mapping(on_disk)?;
+
+        let removed = saved.keys().filter(|key| !new.contains_key(*key));
+        let mut fields = Vec::new();
+        for key in removed.chain(new.keys()) {
+            let value = new.get(key);
+            if key.as_str() == Some("doc_parts") {
+                // Handled below
+                continue;
+            }
+            if value == saved.get(key) {
+                continue;
+            }
+            if current.get(key) != saved.get(key) && current.get(key) != value {
+                return Err(AccessLibraryError::MetadataConflict {
+                    path: path.to_path_buf(),
+                    field: match key.as_str() {
+                        Some(name) => name.to_string(),
+                        None => serde_yaml_ng::to_string(key)?.trim_end().to_string(),
+                    },
+                });
+            }
+            fields.push((key.clone(), value.cloned()));
+        }
+        // `doc_parts` belongs to the text, so it has to match the text that will be in the file. Only
+        // its presence matters.
+        let doc_parts_changed =
+            self.metadata.doc_parts.is_some() != self.saved().metadata.doc_parts.is_some();
+        if (text_is_written || doc_parts_changed)
+            && self.metadata.doc_parts.is_some() != on_disk.doc_parts.is_some()
+        {
+            fields.insert(0, ("doc_parts".into(), new.get("doc_parts").cloned()));
+        }
+        Ok(fields)
     }
 
     fn attachment_path_raw(&self, name: &str) -> PathBuf {
@@ -908,6 +1059,14 @@ async fn resolve_metadata(path: &Path) -> Result<(DocumentMetadata, Storage), Ac
         return Ok((metadata, storage));
     }
     Ok((DocumentMetadata::default(), Storage::None))
+}
+
+async fn read_if_exists(path: &Path) -> Result<Option<String>, std::io::Error> {
+    match fs::read_to_string(path).await {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Reads a Markdown file, leaving out its metadata block.
@@ -1170,7 +1329,7 @@ mod tests {
                 }
             }
         }
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // Embeddings must survive a reload from disk
         let mut reopened = Document::open(collection.clone(), &dir.join("doc.md"))
@@ -1412,7 +1571,7 @@ mod tests {
             .import(Some("Hello world"), None);
 
         // Save
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // Check source file
         let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
@@ -1445,7 +1604,7 @@ mod tests {
             .import(Some("Hello world"), None);
 
         // Save
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // Check source file has text
         let source_content = fs::read_to_string(&dir.join("doc.txt")).await.unwrap();
@@ -1481,7 +1640,7 @@ mod tests {
             .import(Some("Hello world"), None);
 
         // Save
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // Check source file is empty or unchanged
         let source_content = fs::read_to_string(&dir.join("doc.pdf")).await.unwrap();
@@ -1514,7 +1673,7 @@ mod tests {
         let id = Id::<dyn Chunker>::from(&chunker);
         doc.chunked_text(&chunker).await.unwrap();
 
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         let attachments = dir.join(ATTACHMENTS_DIR).join("doc.md");
         let saved: cache::ChunkCache = serde_json::from_slice(
@@ -1556,7 +1715,7 @@ mod tests {
         doc.text.get_mut().unwrap().current = text;
 
         // Save
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // Check metadata file has both text parts
         let file_content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
@@ -1620,7 +1779,7 @@ mod tests {
         );
 
         // Save document
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
@@ -1651,7 +1810,7 @@ mod tests {
         assert!(doc.permissions_required().is_empty());
 
         // Save document
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
@@ -1682,7 +1841,7 @@ mod tests {
         );
 
         // Save document
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.csv")).await.unwrap();
@@ -1712,7 +1871,7 @@ mod tests {
         assert!(doc.permissions_required().is_empty());
 
         // Save document
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.csv")).await.unwrap();
@@ -1740,7 +1899,7 @@ mod tests {
         assert_eq!(doc.text().await.unwrap().export(&mut None), None);
 
         // Save document
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.pdf")).await.unwrap();
@@ -1770,7 +1929,7 @@ mod tests {
         assert!(doc.permissions_required().is_empty());
 
         // Save document
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.pdf")).await.unwrap();
@@ -1806,7 +1965,7 @@ mod tests {
         assert!(doc.permissions_required().is_empty());
 
         // Save document
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         // File(s) must be unchanged
         let content = fs::read_to_string(&dir.join("doc.pdf")).await.unwrap();
@@ -1860,7 +2019,7 @@ mod tests {
             .unwrap()
             .current
             .import(Some("Hello world"), None);
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         let expected_metadata = serde_yaml_ng::to_string(&doc.metadata).unwrap();
@@ -2051,7 +2210,7 @@ mod tests {
         assert_eq!(doc.permissions_required(), &[ON_DEVICE]);
 
         // The document stays restricted after saving.
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
         let reopened = Document::open(collection, &dir.join("doc.md"))
             .await
             .unwrap();
@@ -2129,7 +2288,7 @@ mod tests {
             .unwrap()
             .current
             .import(Some("changed"), None);
-        let err = doc.save().await.unwrap_err();
+        let err = doc.save(OnTextConflict::Fail).await.unwrap_err();
         assert!(
             matches!(err, AccessLibraryError::PermissionsNotStorable(_)),
             "{err}"
@@ -2417,7 +2576,7 @@ mod tests {
         .await
         .unwrap();
 
-        let result = doc.save().await;
+        let result = doc.save(OnTextConflict::Fail).await;
         assert!(
             matches!(result, Err(AccessLibraryError::ChangedOnDisk(_))),
             "{result:?}"
@@ -2444,7 +2603,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(doc.save().await.is_err());
+        assert!(doc.save(OnTextConflict::Fail).await.is_err());
         assert_eq!(fs::read(dir.join("doc.md")).await.unwrap(), unreadable);
     }
 
@@ -2456,7 +2615,11 @@ mod tests {
         .await
         .unwrap();
 
-        open_doc(&dir, "doc.md").await.save().await.unwrap();
+        open_doc(&dir, "doc.md")
+            .await
+            .save(OnTextConflict::Fail)
+            .await
+            .unwrap();
 
         let reopened = open_doc(&dir, "doc.md").await;
         assert_eq!(read_text(&reopened).await.as_deref(), Some("hello world"));
@@ -2482,7 +2645,11 @@ two
         .await
         .unwrap();
 
-        open_doc(&dir, "doc.pdf").await.save().await.unwrap();
+        open_doc(&dir, "doc.pdf")
+            .await
+            .save(OnTextConflict::Fail)
+            .await
+            .unwrap();
 
         let reopened = open_doc(&dir, "doc.pdf").await;
         let text = reopened.text().await.unwrap();
@@ -2703,7 +2870,7 @@ hello",
 
         let mut text = doc.text_mut().await.unwrap();
         text.parts_mut().next().unwrap().content_mut().push('!');
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
         assert_eq!(read_file(&dir, "page.html").await, "<p>hello</p>");
         assert!(read_file(&dir, "page.md").await.ends_with("\n---\nhello!"));
     }
@@ -2771,7 +2938,7 @@ hello",
 
         doc.create_sidecar(TextLocation::Sidecar).await.unwrap();
         doc.text_mut().await.unwrap().push_part("", "text");
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         let reopened = open_doc(&dir, "foo.pdf").await;
         assert_eq!(reopened.metadata(), doc.metadata());
@@ -2813,7 +2980,7 @@ hello",
         .await
         .unwrap();
 
-        let result = doc.save().await;
+        let result = doc.save(OnTextConflict::Fail).await;
         assert!(
             matches!(result, Err(AccessLibraryError::ChangedOnDisk(_))),
             "{result:?}"
@@ -2833,7 +3000,11 @@ hello",
         .await
         .unwrap();
 
-        open_doc(&dir, "foo.txt").await.save().await.unwrap();
+        open_doc(&dir, "foo.txt")
+            .await
+            .save(OnTextConflict::Fail)
+            .await
+            .unwrap();
         let saved = read_file(&dir, "foo.md").await;
         assert_eq!(saved.split_once("\n---\n").unwrap().1, notes);
     }
@@ -2888,7 +3059,11 @@ tags: [a, b]
         })
         .await
         .unwrap();
-        open_doc(&dir, "doc.md").await.save().await.unwrap();
+        open_doc(&dir, "doc.md")
+            .await
+            .save(OnTextConflict::Fail)
+            .await
+            .unwrap();
         read_file(&dir, "doc.md").await
     }
 
@@ -2944,7 +3119,11 @@ text
         })
         .await
         .unwrap();
-        open_doc(&dir, "doc.pdf").await.save().await.unwrap();
+        open_doc(&dir, "doc.pdf")
+            .await
+            .save(OnTextConflict::Fail)
+            .await
+            .unwrap();
         assert_eq!(read_file(&dir, "doc.md").await, sidecar);
     }
 
@@ -2964,7 +3143,7 @@ text
         })
         .await
         .unwrap();
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
         assert_eq!(read_file(&dir, "doc.md").await, edited);
     }
 
@@ -2996,7 +3175,7 @@ text
             .unwrap();
             let mut doc = open_doc(&dir, "doc.md").await;
             edit_text(&mut doc, "# Heading", "# Title").await;
-            doc.save().await.unwrap();
+            doc.save(OnTextConflict::Fail).await.unwrap();
             assert_eq!(
                 read_file(&dir, "doc.md").await,
                 contents.replace("# Heading", "# Title")
@@ -3019,7 +3198,7 @@ text
         })
         .await
         .unwrap();
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
         assert_eq!(
             read_file(&dir, "doc.md").await,
             markdown_file("on-device", "new")
@@ -3045,7 +3224,7 @@ text",
         let mut doc = open_doc(&dir, "doc.md").await;
         doc.text().await.unwrap();
         doc.metadata.required_permissions = Some(vec![ON_DEVICE]);
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         assert_eq!(
             read_file(&dir, "doc.md").await,
@@ -3075,7 +3254,7 @@ text"
 
         doc.text().await.unwrap();
         doc.metadata.required_permissions = Some(vec![]);
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
         assert_eq!(
             read_file(&dir, "doc.md").await,
             contents.replace("[public]", "[]")
@@ -3091,7 +3270,7 @@ text"
         .unwrap();
         let mut doc = open_doc(&dir, "doc.md").await;
         doc.text_mut().await.unwrap().push_part("2", "two");
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         let reopened = open_doc(&dir, "doc.md").await;
         let text = reopened.text().await.unwrap();
@@ -3272,7 +3451,7 @@ text"
         .unwrap();
         let mut doc = open_doc(&dir, "note.md").await;
         doc.text_mut().await.unwrap().push_part("2", "two");
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         let reopened = open_doc(&dir, "note.md").await;
         let text = reopened.text().await.unwrap();
@@ -3289,7 +3468,7 @@ text"
         .unwrap();
         let mut doc = open_doc(&dir, "note.md").await;
         doc.text_mut().await.unwrap().push_part("", "text");
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
         assert_eq!(read_file(&dir, "note.md").await, "text");
     }
 
@@ -3326,7 +3505,7 @@ text"
             .unwrap();
             let mut doc = try_open_doc(&dir, "note.md").await.expect(yaml);
             assert_eq!(doc.permissions_required(), &[ON_DEVICE], "{yaml}");
-            doc.save().await.expect(yaml);
+            doc.save(OnTextConflict::Fail).await.expect(yaml);
             assert_eq!(read_file(&dir, "note.md").await, contents);
         }
     }
@@ -3346,7 +3525,7 @@ text"
 
             doc.text_mut().await.unwrap();
             doc.metadata.required_permissions = Some(vec![]);
-            doc.save().await.expect(field);
+            doc.save(OnTextConflict::Fail).await.expect(field);
             assert_eq!(
                 read_file(&dir, "note.md").await,
                 contents.replace("[public]", "[]")
@@ -3363,11 +3542,264 @@ text"
         .unwrap();
         let mut doc = open_doc(&dir, "note.md").await;
         doc.text_mut().await.unwrap().push_part("2", "two");
-        doc.save().await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
 
         let reopened = open_doc(&dir, "note.md").await;
         let text = reopened.text().await.unwrap();
         let parts: Vec<_> = text.parts().map(|p| p.content()).collect();
         assert_eq!(parts, ["one", "two"]);
+    }
+
+    // Conflicting changes
+
+    async fn write_file(dir: &TempTree<'_>, name: &str, contents: &str) {
+        fs::write(dir.join(name), contents).await.unwrap();
+    }
+
+    async fn replace_text(doc: &mut Document, new_text: &str) {
+        let mut text = TextData::new();
+        text.push_part("", new_text);
+        doc.text().await.unwrap();
+        doc.text.get_mut().unwrap().current = text;
+    }
+
+    #[tokio::test]
+    async fn text_changed_on_both_sides_is_only_overwritten_on_request() {
+        const SIDECAR: &str = "---\nsidecar_for: pdf\ntext: sidecar\n---\n";
+        const TXT_SIDECAR: &str = "---\nsidecar_for: txt\ntext: source\n---\n";
+        for (name, text_file, front_matter) in [
+            ("plain.md", "plain.md", ""),
+            ("note.md", "note.md", "---\ntitle: x\n---\n"),
+            ("plain.txt", "plain.txt", ""),
+            ("page.txt", "page.txt", ""),
+            ("scan.pdf", "scan.md", SIDECAR),
+        ] {
+            let dir = TempTree::new(fs_tree! {
+                "plain.md" => "old",
+                "note.md" => "---\ntitle: x\n---\nold",
+                "plain.txt" => "old",
+                "page.txt" => "old",
+                "page.md" => TXT_SIDECAR,
+                "scan.pdf" => "%PDF",
+                "scan.md" => { format!("{SIDECAR}old") },
+            })
+            .await
+            .unwrap();
+            let mut doc = open_doc(&dir, name).await;
+            replace_text(&mut doc, "ours").await;
+            let theirs = format!("{front_matter}theirs");
+            write_file(&dir, text_file, &theirs).await;
+
+            // Failing must not make the next attempt succeed
+            for _ in 0..2 {
+                let result = doc.save(OnTextConflict::Fail).await;
+                assert!(
+                    matches!(result, Err(AccessLibraryError::TextConflict(_))),
+                    "{name}: {result:?}"
+                );
+                assert_eq!(read_file(&dir, text_file).await, theirs);
+            }
+
+            doc.save(OnTextConflict::Overwrite).await.unwrap();
+            assert_eq!(
+                read_file(&dir, text_file).await,
+                format!("{front_matter}ours")
+            );
+
+            // The conflict is resolved
+            replace_text(&mut doc, "ours again").await;
+            doc.save(OnTextConflict::Fail).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn same_text_on_both_sides_is_not_a_conflict() {
+        for name in ["note.md", "note.txt"] {
+            let dir = TempTree::new(fs_tree! {
+                "note.md" => "old",
+                "note.txt" => "old",
+            })
+            .await
+            .unwrap();
+            let mut doc = open_doc(&dir, name).await;
+            replace_text(&mut doc, "new").await;
+            write_file(&dir, name, "new").await;
+            doc.save(OnTextConflict::Fail).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_twice_is_not_a_conflict_if_text_starts_with_blank_lines() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\ntitle: x\n---\nold",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        for text in ["\n\none", "\n\ntwo"] {
+            replace_text(&mut doc, text).await;
+            doc.save(OnTextConflict::Fail).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn text_conflict_is_detected_after_saving_only_metadata() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\nrequired_permissions: [public]\n---\nold",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        doc.text().await.unwrap();
+        write_file(
+            &dir,
+            "note.md",
+            "---\nrequired_permissions: [public]\n---\ntheirs",
+        )
+        .await;
+
+        doc.metadata.required_permissions = Some(vec![]);
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(
+            read_file(&dir, "note.md").await,
+            "---\nrequired_permissions: []\n---\ntheirs"
+        );
+
+        replace_text(&mut doc, "ours").await;
+        let result = doc.save(OnTextConflict::Fail).await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::TextConflict(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_field_changed_on_both_sides_is_never_overwritten() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        replace_text(&mut doc, "ours").await;
+        doc.metadata.required_permissions = Some(vec![]);
+        let theirs = "---\nrequired_permissions: [on-device]\n---\ntext";
+        write_file(&dir, "note.md", theirs).await;
+
+        for on_text_conflict in [OnTextConflict::Fail, OnTextConflict::Overwrite] {
+            let result = doc.save(on_text_conflict).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(AccessLibraryError::MetadataConflict { field, .. })
+                        if field == "required_permissions"
+                ),
+                "{result:?}"
+            );
+            assert_eq!(read_file(&dir, "note.md").await, theirs);
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_conflict_in_sidecar_leaves_source_unchanged() {
+        let dir = TempTree::new(fs_tree! {
+            "page.txt" => "old",
+            "page.md" => "---\nsidecar_for: txt\ntext: source\n---\n",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "page.txt").await;
+        replace_text(&mut doc, "ours").await;
+        doc.metadata.required_permissions = Some(vec![]);
+        write_file(
+            &dir,
+            "page.md",
+            "---\nsidecar_for: txt\ntext: source\nrequired_permissions: [on-device]\n---\n",
+        )
+        .await;
+
+        let result = doc.save(OnTextConflict::Overwrite).await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::MetadataConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(read_file(&dir, "page.txt").await, "old");
+    }
+
+    #[tokio::test]
+    async fn different_changes_on_both_sides_are_kept() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\ntitle: old\nrequired_permissions: [public]\n---\nold",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        replace_text(&mut doc, "ours").await;
+        doc.metadata.required_permissions = Some(vec![]);
+        write_file(
+            &dir,
+            "note.md",
+            "---\ntitle: theirs\nrequired_permissions: [public]\n---\nold",
+        )
+        .await;
+
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(
+            read_file(&dir, "note.md").await,
+            "---\ntitle: theirs\nrequired_permissions: []\n---\nours"
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_text_does_not_restore_deleted_front_matter() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\ntitle: x\n---\nold",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        replace_text(&mut doc, "ours").await;
+        write_file(&dir, "note.md", "old").await;
+
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(read_file(&dir, "note.md").await, "ours");
+    }
+
+    #[tokio::test]
+    async fn overwriting_text_also_overwrites_its_division_into_parts() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "one",
+        })
+        .await
+        .unwrap();
+        let mut ours = open_doc(&dir, "note.md").await;
+        replace_text(&mut ours, "ours").await;
+
+        let mut theirs = open_doc(&dir, "note.md").await;
+        theirs.text_mut().await.unwrap().push_part("2", "two");
+        theirs.save(OnTextConflict::Fail).await.unwrap();
+
+        ours.save(OnTextConflict::Overwrite).await.unwrap();
+        assert_eq!(read_file(&dir, "note.md").await, "ours");
+    }
+
+    #[tokio::test]
+    async fn deleted_file_is_written_again_in_full() {
+        let contents = "---\nrequired_permissions:\n- public\n---\ntext";
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => contents,
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        doc.text().await.unwrap();
+        doc.metadata.required_permissions = Some(vec![ON_DEVICE]);
+        fs::remove_file(dir.join("note.md")).await.unwrap();
+
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(
+            read_file(&dir, "note.md").await,
+            contents.replace("public", "on-device")
+        );
     }
 }

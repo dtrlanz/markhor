@@ -13,7 +13,8 @@ use crate::{
     embedding::{Embedding, EmbeddingError, EmbeddingModel},
     extension::{Comp, Id},
     library::{
-        AccessLibraryError, ChunkDocumentError, ChunkIdx, Collection, Document, HashValue, Scope,
+        AccessLibraryError, ChunkDocumentError, ChunkIdx, Collection, Document, HashValue,
+        OnTextConflict, Scope,
     },
     vector_store::{DocVersionId, VectorView},
 };
@@ -159,7 +160,7 @@ impl Retriever {
         };
         sender.send((id, vectors)).await.unwrap();
         // Save document with new embeddings so they can be loaded from disk later
-        doc.save().await?;
+        doc.save(OnTextConflict::Fail).await?;
         Ok(())
     }
 

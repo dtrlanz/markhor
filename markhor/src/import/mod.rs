@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use markhor_core::{
-    library::{AccessLibraryError, Document, Folder, NewSource},
+    library::{AccessLibraryError, Document, Folder, NewSource, OnTextConflict},
     ocr::{OcrError, OcrInput, OcrModel, OcrOptions, OcrPage, media_type_from_url},
     permissions::Permission,
 };
@@ -215,7 +215,7 @@ async fn store_text(
     for (id, content) in parts {
         text.push_part(id, content);
     }
-    doc.save().await?;
+    doc.save(OnTextConflict::Fail).await?;
     Ok(())
 }
 

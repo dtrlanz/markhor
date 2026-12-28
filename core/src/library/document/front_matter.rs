@@ -54,11 +54,21 @@ pub(super) fn split(content: &str) -> (&str, &str) {
 
 /// Sets `fields` in a metadata block, as returned by [`split`], and removes those that are `None`.
 /// Fields that have the right value already and everything else are left as they are, including
-/// comments and formatting.
+/// comments and formatting. If there is no block yet, this creates one.
 ///
 /// Returns `None` if the block does not contain a valid mapping.
 pub(super) fn update(block: &str, fields: &[(Value, Option<Value>)]) -> Option<String> {
-    let current = match parse(block) {
+    let parsed = parse(block);
+    if !is_present(&parsed) {
+        let fields = fields.iter().cloned();
+        let new = Mapping::from_iter(fields.filter_map(|(key, value)| Some((key, value?))));
+        return if new.is_empty() {
+            Some(block.to_string())
+        } else {
+            Some(format!("---\n{}---\n", to_yaml(&new)?))
+        };
+    }
+    let current = match parsed {
         Ok(Value::Mapping(current)) => current,
         // Only comments
         Ok(Value::Null) => Mapping::new(),
@@ -207,6 +217,12 @@ mod tests {
             assert_eq!(metadata.get("key").unwrap(), "new", "{updated}");
             assert_eq!(metadata.get("a").unwrap(), 1, "{updated}");
         }
+    }
+
+    #[test]
+    fn update_creates_missing_block() {
+        assert_eq!(set("", "a", Some("b")).unwrap(), "---\na: b\n---\n");
+        assert_eq!(set("", "a", None).unwrap(), "");
     }
 
     #[test]

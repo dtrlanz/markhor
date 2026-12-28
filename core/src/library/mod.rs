@@ -20,6 +20,7 @@ pub use document::{
     Document,
     DocumentMetadata,
     NewSource,
+    OnTextConflict,
     Part,
     Text,
     TextLocation,
@@ -80,6 +81,12 @@ pub enum AccessLibraryError {
 
     #[error("Metadata changed on disk since the document was opened: {0}")]
     ChangedOnDisk(PathBuf),
+
+    #[error("Text in {0} was changed by someone else since the document was loaded")]
+    TextConflict(PathBuf),
+
+    #[error("`{field}` in {path} was changed by someone else since the document was loaded")]
+    MetadataConflict { path: PathBuf, field: String },
 
     #[error("File already exists: {0}")]
     FileAlreadyExists(PathBuf),
