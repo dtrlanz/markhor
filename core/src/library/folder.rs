@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use tokio::fs::{self, ReadDir};
 use tracing::{debug, error, instrument, warn};
 
-use crate::library::{AccessLibraryError, Document, NewSource, document};
+use crate::library::{
+    ATTACHMENTS_DIR, AccessLibraryError, COLLECTION_CONFIG_DIR, Document, NewSource, document,
+};
 use crate::permissions::Permission;
 
 use super::Collection;
@@ -50,7 +52,8 @@ impl Folder {
     }
 
     /// Returns a stream over the entries in this folder. Each entry is either a Folder or a
-    /// Document.
+    /// Document. Directories holding attachments and caches or the collection's configuration are
+    /// left out.
     pub async fn read(&self) -> Result<Read, std::io::Error> {
         let read_dir = fs::read_dir(&self.absolute_path).await?;
         Ok(Read {
@@ -193,6 +196,10 @@ impl Read {
                     let path = entry.path();
                     let metadata = entry.metadata().await?;
                     let entry = if metadata.is_dir() {
+                        let name = entry.file_name();
+                        if name == ATTACHMENTS_DIR || name == COLLECTION_CONFIG_DIR {
+                            continue;
+                        }
                         let folder = open_folder(path, self.collection.clone()).await?;
                         ReadEntry::Folder(folder)
                     } else if metadata.is_file() {
@@ -278,8 +285,8 @@ impl ReadRecursive {
 
 #[cfg(test)]
 mod tests {
-    use crate::library::COLLECTION_CONFIG_DIR;
     use crate::library::fs_test_utils::{TempTree, fs_tree};
+    use crate::library::{ATTACHMENTS_DIR, COLLECTION_CONFIG_DIR};
 
     use super::*;
 
@@ -330,6 +337,50 @@ mod tests {
             .collect();
         paths.sort();
         assert_eq!(paths, ["foo.pdf", "note.md", "note.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn listing_skips_attachments_and_config() {
+        let dir = TempTree::new(fs_tree! {
+            COLLECTION_CONFIG_DIR => {
+                "collection.yaml" => "created: 2024-01-01T00:00:00Z\nlast_modified: 2024-01-01T00:00:00Z\n",
+            },
+            "doc.md" => "hello",
+            ATTACHMENTS_DIR => {
+                "doc.md" => {
+                    "image.png" => b"png",
+                    ".chunker.json" => "{}",
+                },
+            },
+            "child" => {
+                "nested.md" => "hello",
+                ATTACHMENTS_DIR => {
+                    "nested.md" => {
+                        "image.png" => b"png",
+                    },
+                },
+            },
+        })
+        .await
+        .unwrap();
+        let root = Collection::open(&dir).await.unwrap().root();
+
+        let entries = root.read().await.unwrap().into_vec().await.unwrap();
+        let mut paths: Vec<_> = entries
+            .iter()
+            .map(|entry| match entry {
+                ReadEntry::Folder(folder) => folder.path(),
+                ReadEntry::Document(doc) => doc.path(),
+            })
+            .collect();
+        paths.sort();
+        assert_eq!(paths, [Path::new("child"), Path::new("doc.md")]);
+
+        let read = root.read_recursive().await.unwrap();
+        let docs = read.into_vec().await.unwrap();
+        let mut names: Vec<_> = docs.iter().map(|doc| doc.name()).collect();
+        names.sort();
+        assert_eq!(names, ["doc", "nested"]);
     }
 
     #[tokio::test]
