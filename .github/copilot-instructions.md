@@ -6,6 +6,7 @@ Markhor is an alpha Rust workspace (edition 2024, resolver 3) for Markdown-based
 
 - Build: `cargo build` (whole workspace)
 - Run binaries. The `markhor` package is a library with no binary, so `cargo run -p markhor` fails. The user-facing CLI is the `markhor` binary in package `markhor_cli`:
+  - Create a collection in the current folder: `cargo run -p markhor_cli -- init`
   - Chat: `cargo run -p markhor_cli -- chat --model <id>`
   - Import with OCR: `cargo run -p markhor_cli -- import <file-or-url>`
   - Chat simulator (dev only): `cargo run -p markhor_chat_sim` (binary `markhor-chat-sim`)
@@ -13,7 +14,7 @@ Markhor is an alpha Rust workspace (edition 2024, resolver 3) for Markdown-based
 - Test one crate: `cargo test -p markhor_core` (package names: `markhor_core`, `markhor_extensions`, `markhor`, `markhor_cli`, `markhor_chat_sim`, `markhor_util`, `markhor_core_derive`)
 - Test one test by name: `cargo test -p markhor_core dependencies::provide::tests::derive_provide -- --exact`
   - Without `--exact`, a plain substring filter works: `cargo test -p markhor_core provide`
-- Include ignored tests: append `-- --ignored`. Ignored tests in `markhor_extensions` and `markhor/tests` call live APIs and need `GOOGLE_API_KEY`, `MISTRAL_API_KEY`, or `ANTHROPIC_API_KEY`; don't run them without keys.
+- Include ignored tests: append `-- --ignored`. Ignored tests in `markhor_extensions` and `markhor/tests` call live APIs and need `GOOGLE_API_KEY`, `MISTRAL_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`; don't run them without keys.
 - There is no CI, Makefile, or lint config. Use `cargo clippy --workspace` and `cargo fmt` with defaults if needed.
 
 ## Workspace layout
@@ -24,9 +25,9 @@ Package name differs from directory name:
 |---|---|---|
 | `core/` | `markhor_core` | Domain logic: library (collections, documents, folders), chat/embedding traits, chunking, markdown, permissions, dependency injection, extension trait |
 | `core_derive/` | `markhor_core_derive` | Proc macro `#[derive(Provide)]` used by `markhor_core` |
-| `extensions/` | `markhor_extensions` | Concrete extensions: `google` (Gemini API, serves Gemini/Gemma models), `anthropic`, `openai`, `mistral` (chat, OCR and files), `chunking::plaintext`, `plugin` |
-| `markhor/` | `markhor` | Library (no binary): `agent` (agent builder/config), `chat` (`Simple` chat orchestration), `user`. `cli.rs` holds clap definitions that no binary uses yet |
-| `cli/` | `markhor_cli` | The `markhor` binary (subcommands `chat`, `import`; sources in `cli/src/commands/`) and the terminal UI library (`convert`, `html`, `ui`) |
+| `extensions/` | `markhor_extensions` | Concrete extensions: `google` (Gemini API, serves Gemini/Gemma models), `anthropic`, `openai`, `mistral` (chat, OCR and files), `chunking::plaintext` |
+| `markhor/` | `markhor` | Library (no binary): `agent` (agent builder/config), `chat` (`Simple` chat orchestration), `import` (document import with OCR), `user` |
+| `cli/` | `markhor_cli` | The `markhor` binary (subcommands `init`, `chat`, `import`; sources in `cli/src/commands/`) and the terminal UI library (`convert`, `html`, `ui`) |
 | `cli/sim` | `markhor_chat_sim` | Unpublished dev simulator binary `markhor-chat-sim` |
 | `util/` | `markhor_util` | Placeholder |
 
@@ -42,11 +43,11 @@ Dependency direction: `cli` and `cli/sim` and `markhor` → `markhor_extensions`
 - `#[derive(Provide)]` (from `markhor_core_derive`) generates impls from field attributes: `#[provide(each)]`, `filter = ...`, `map = ...`, `key = ...`, `sort_by = ...`. `sort_by_key` and `sort_by_field` are unimplemented. Always write `#[provide(crate = "crate")]` inside `markhor_core`.
 - `Comp<T>` (`extension/comp.rs`) derefs to the component and wraps it with its owning extension (`extension()`, an `Arc<dyn Extension>`) and a `TrackingGuard`. Use `Comp<dyn ChatModel>` etc. as the resolved type. `metadata_id()` gives a stable identifier string.
 
-**Permissions.** `core/src/permissions/` uses `Restricted` (resources declare `permissions_required()`) and `Authorized` (actors declare `permissions_granted()`). An actor may access a resource only if it holds all required permissions. Built-in permissions: `ON_DEVICE`, `NOT_USED_FOR_TRAINING`, `PUBLIC` (hierarchy: `ON_DEVICE` > `NOT_USED_FOR_TRAINING` > `PUBLIC`). `GDPR` exists only in `#[cfg(test)]` builds (`permission.rs`); it is not a built-in permission. `Session::restrict_access` narrows what a session may do.
+**Permissions.** `core/src/permissions/` uses `Restricted` (resources declare `permissions_required()`) and `Authorized` (actors declare `permissions_granted()`). An actor may access a resource only if it holds all required permissions. Built-in permissions: `ON_DEVICE`, `NOT_USED_FOR_TRAINING`, `PUBLIC` (hierarchy: `ON_DEVICE` > `NOT_USED_FOR_TRAINING` > `PUBLIC`). `GDPR` exists only in `#[cfg(test)]` builds (`permission.rs`); it is not a built-in permission. `Session::require_permissions` raises the permissions required of a session's actors. Requirements never go back down; unused API keys and extensions that lack them are dropped, and the call fails if one in use lacks them.
 
 **Library model.** `core/src/library/` is the on-disk knowledge base:
 - A collection is a directory with a `.markhor/` config dir (`COLLECTION_CONFIG_DIR` in `library/mod.rs`). `Collection::open(path)` opens exactly that directory and returns `InCollection` if it sits inside one. `Folder::open(path)` walks up to the containing collection. Nested collections are rejected (`find_collection_descendant`, `library/collection.rs`).
-- Documents are Markdown files with YAML metadata. Derived data goes to `attachments/<document file name>/` (`ATTACHMENTS_DIR`), with `.cache.yaml` and `.chunks_<chunker-id>.yaml` files.
+- Documents are Markdown files with YAML metadata. Derived data goes to `attachments/<document file name>/` (`ATTACHMENTS_DIR`), with one `.<chunker alias>.json` chunk cache per chunker (`library/document/cache/`).
 - Chunks are cached per chunker ID, so changing a chunker invalidates only its own cache.
 
 **Error handling.** Core uses `thiserror` enums (`MarkhorError` in `core/src/lib.rs`, plus per-module errors such as `ResolveDependencyError`, `InitExtensionError`, `AccessLibraryError`). The CLI uses `anyhow` at the top level.
@@ -55,11 +56,11 @@ Dependency direction: `cli` and `cli/sim` and `markhor` → `markhor_extensions`
 
 ## Work-in-progress areas (important when changing code)
 
-- `todo!()` placeholders in `core/src/dependencies/session.rs` (permission elevation failures) and `core/src/library/document/mod.rs` (Document permissions, text-load errors for chunks). `core/src/library/folder.rs` has one as well.
+- `core/src/library/folder.rs` has a `todo!()` in `create_document` (names containing a path separator).
 - `markhor/src/agent/config.rs` and `core/src/chat/group.rs` have `unimplemented!()`.
-- `core/src/library/document/mod.rs` has `unimplemented!()` in text loading (around lines 97 and 375), in addition to the `todo!()`s above.
+- `core/src/library/document/mod.rs` has `unimplemented!()` for lazy text loading (`text`, `chunked_text`). `Document::open` loads text eagerly, so current paths don't reach it. `cache/mod.rs` has one for configurable cache directories.
 - Ignored tests in `core/src/dependencies/session.rs` (`#[ignore = "waiting for dependency tracking redesign/alternative"]`) are known-broken; don't treat them as regressions.
-- `markhor::cli` (clap definitions) is not wired to a binary. `util` is a placeholder.
+- `util` is a placeholder.
 
 When implementing a feature that touches these areas, finish the existing `todo!()`/`unimplemented!()` paths and wiring rather than adding a parallel path.
 
