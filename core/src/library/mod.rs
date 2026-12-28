@@ -70,6 +70,9 @@ pub enum AccessLibraryError {
     #[error("Invalid ID: {0}")]
     InvalidId(String),
 
+    #[error("Metadata changed on disk since the document was opened: {0}")]
+    ChangedOnDisk(PathBuf),
+
     #[error("File already exists: {0}")]
     FileAlreadyExists(PathBuf),
 

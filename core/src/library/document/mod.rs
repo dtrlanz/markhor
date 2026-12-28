@@ -690,6 +690,13 @@ async fn read_markdown_file<T: DeserializeOwned>(
     Ok((text, metadata_result))
 }
 
+/// Reads the metadata block at the start of a Markdown file without reading the text after it.
+async fn read_metadata_header<T: DeserializeOwned>(
+    _path: &Path,
+) -> Result<Result<T, serde_yaml_ng::Error>, std::io::Error> {
+    todo!("read up to the end of the metadata block")
+}
+
 async fn write_markdown_file<T: Serialize + ?Sized>(
     path: &Path,
     text: &str,
@@ -907,7 +914,7 @@ mod tests {
     use crate::extension::TryIntoComp;
     use crate::library::document::text::PartData;
     use crate::library::fs_test_utils::{TempTree, fs_tree};
-    use crate::permissions::ON_DEVICE;
+    use crate::permissions::{ON_DEVICE, PUBLIC};
     use crate::{chunking::test_chunker::FixedSizeChunkerExtension, embedding::Embedding};
 
     #[tokio::test]
@@ -1939,7 +1946,7 @@ mod tests {
     #[tokio::test]
     #[test_log::test]
     async fn create_document_stores_requested_permissions() {
-        use crate::permissions::{Actor, Authorized, PUBLIC, Permission};
+        use crate::permissions::{Actor, Authorized, Permission};
 
         let dir = TempTree::new(fs_tree! {}).await.unwrap();
         let collection = Collection::open(&dir).await.unwrap();
@@ -2019,5 +2026,371 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    // Lazy loading
+
+    const PDF: &[u8] = b"%PDF";
+    const INVALID_UTF8: &[u8] = b"\xff\xfe";
+
+    /// Contents of a Markdown file with its metadata in front matter.
+    fn markdown_file(permission: &str, text: &str) -> String {
+        format!(
+            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nrequired_permissions: [{permission}]\n---\n{text}"
+        )
+    }
+
+    /// Contents of a sidecar file. `text` is only meaningful for binary sources.
+    fn sidecar_file(mime: &str, permission: &str, text: &str) -> String {
+        format!(
+            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: {mime}\nmetadata_location: metadata-file\nrequired_permissions: [{permission}]\n---\n{text}"
+        )
+    }
+
+    async fn open_doc(dir: &TempTree<'_>, name: &str) -> Document {
+        let collection = Collection::open(dir).await.unwrap();
+        Document::open(collection, &dir.join(name)).await.unwrap()
+    }
+
+    async fn read_text(doc: &Document) -> Option<String> {
+        doc.text().await.unwrap().export(&mut None)
+    }
+
+    async fn assert_changed_on_disk(doc: &Document) {
+        let result = doc.text().await.map(|text| text.export(&mut None));
+        assert!(
+            matches!(result, Err(AccessLibraryError::ChangedOnDisk(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_loads_on_first_use() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "doc.md").await;
+        assert!(doc.text.get().is_none());
+
+        assert_eq!(read_text(&doc).await.as_deref(), Some("hello world"));
+        assert!(doc.text.get().is_some());
+    }
+
+    #[tokio::test]
+    async fn text_mut_loads_on_first_use() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+
+        let mut doc = open_doc(&dir, "doc.md").await;
+        assert!(doc.text.get().is_none());
+
+        let mut text = doc.text_mut().await.unwrap();
+        assert_eq!(text.parts_mut().next().unwrap().content(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn chunked_text_loads_on_first_use() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+
+        let mut doc = open_doc(&dir, "doc.md").await;
+        assert!(doc.text.get().is_none());
+
+        let text = doc.chunked_text(&chunker).await.unwrap();
+        let chunks: Vec<_> = text.chunks().map(|c| c.content().to_string()).collect();
+        assert_eq!(chunks, ["hello", " worl", "d"]);
+    }
+
+    #[tokio::test]
+    async fn open_does_not_read_text_after_front_matter() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => { [markdown_file("public", "").as_bytes(), INVALID_UTF8].concat() },
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "doc.md").await;
+        assert_eq!(doc.permissions_required(), &[PUBLIC]);
+        assert!(doc.text().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn open_does_not_read_text_in_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.pdf" => PDF,
+            "doc.pdf.mark" => {
+                [sidecar_file("application/pdf", "public", "").as_bytes(), INVALID_UTF8].concat()
+            },
+        })
+        .await
+        .unwrap();
+
+        let doc = open_doc(&dir, "doc.pdf").await;
+        assert_eq!(doc.permissions_required(), &[PUBLIC]);
+        assert!(doc.text().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn text_is_refused_after_front_matter_changes() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "old") },
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "doc.md").await;
+
+        dir.add(fs_tree! {
+            "doc.md" => { markdown_file("on-device", "secret") },
+        })
+        .await
+        .unwrap();
+        assert_changed_on_disk(&doc).await;
+    }
+
+    #[tokio::test]
+    async fn text_is_refused_after_front_matter_is_added() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.md" => "old",
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "doc.md").await;
+
+        dir.add(fs_tree! {
+            "doc.md" => { markdown_file("on-device", "secret") },
+        })
+        .await
+        .unwrap();
+        assert_changed_on_disk(&doc).await;
+    }
+
+    #[tokio::test]
+    async fn text_is_refused_after_sidecar_of_binary_source_changes() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.pdf" => PDF,
+            "doc.pdf.mark" => { sidecar_file("application/pdf", "public", "old") },
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "doc.pdf").await;
+
+        dir.add(fs_tree! {
+            "doc.pdf.mark" => { sidecar_file("application/pdf", "on-device", "secret") },
+        })
+        .await
+        .unwrap();
+        assert_changed_on_disk(&doc).await;
+    }
+
+    #[tokio::test]
+    async fn text_is_refused_after_sidecar_of_text_source_changes() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.txt" => "old",
+            "doc.txt.mark" => { sidecar_file("text/plain", "public", "") },
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "doc.txt").await;
+
+        dir.add(fs_tree! {
+            "doc.txt" => "secret",
+            "doc.txt.mark" => { sidecar_file("text/plain", "on-device", "") },
+        })
+        .await
+        .unwrap();
+        assert_changed_on_disk(&doc).await;
+    }
+
+    #[tokio::test]
+    async fn text_is_refused_after_sidecar_is_added() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.txt" => "old",
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "doc.txt").await;
+
+        dir.add(fs_tree! {
+            "doc.txt" => "secret",
+            "doc.txt.mark" => { sidecar_file("text/plain", "on-device", "") },
+        })
+        .await
+        .unwrap();
+        assert_changed_on_disk(&doc).await;
+    }
+
+    #[tokio::test]
+    async fn edited_text_is_loaded_if_front_matter_is_unchanged() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "old") },
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "doc.md").await;
+
+        dir.add(fs_tree! {
+            "doc.md" => { markdown_file("public", "new") },
+        })
+        .await
+        .unwrap();
+        assert_eq!(read_text(&doc).await.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn edited_text_is_loaded_if_document_has_no_metadata() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.md" => "old",
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "doc.md").await;
+
+        dir.add(fs_tree! {
+            "doc.md" => "new",
+        })
+        .await
+        .unwrap();
+        assert_eq!(read_text(&doc).await.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn save_does_not_overwrite_changed_metadata() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "old") },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+
+        let changed = markdown_file("on-device", "new");
+        dir.add(fs_tree! {
+            "doc.md" => { changed.clone() },
+        })
+        .await
+        .unwrap();
+
+        let result = doc.save().await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::ChangedOnDisk(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("doc.md")).await.unwrap(),
+            changed
+        );
+    }
+
+    #[tokio::test]
+    async fn save_does_not_overwrite_unreadable_text() {
+        let mut dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "old") },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+
+        let unreadable = [markdown_file("public", "").as_bytes(), INVALID_UTF8].concat();
+        dir.add(fs_tree! {
+            "doc.md" => { unreadable.clone() },
+        })
+        .await
+        .unwrap();
+
+        assert!(doc.save().await.is_err());
+        assert_eq!(fs::read(dir.join("doc.md")).await.unwrap(), unreadable);
+    }
+
+    #[tokio::test]
+    async fn save_keeps_unread_text_in_source_file() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => { markdown_file("public", "hello world") },
+        })
+        .await
+        .unwrap();
+
+        open_doc(&dir, "doc.md").await.save().await.unwrap();
+
+        let reopened = open_doc(&dir, "doc.md").await;
+        assert_eq!(read_text(&reopened).await.as_deref(), Some("hello world"));
+    }
+
+    #[tokio::test]
+    async fn save_keeps_unread_text_parts_in_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.pdf" => PDF,
+            "doc.pdf.mark" => "---
+id: 123e4567-e89b-12d3-a456-426614174000
+mime: application/pdf
+metadata_location: metadata-file
+doc_parts: ''
+required_permissions: [public]
+---
+<milestone unit=\"part\" n=\"1\" />
+one
+<milestone unit=\"part\" n=\"2\" />
+two
+",
+        })
+        .await
+        .unwrap();
+
+        open_doc(&dir, "doc.pdf").await.save().await.unwrap();
+
+        let reopened = open_doc(&dir, "doc.pdf").await;
+        let text = reopened.text().await.unwrap();
+        let parts: Vec<_> = text.parts().map(|p| (p.id(), p.content())).collect();
+        assert_eq!(parts, [("1", "one"), ("2", "two")]);
+        assert_eq!(fs::read(dir.join("doc.pdf")).await.unwrap(), PDF);
+    }
+
+    /// The header reader must recognize exactly the metadata blocks that the Markdown parser does.
+    #[tokio::test]
+    async fn metadata_header_agrees_with_full_parse() {
+        // (contents, expected title)
+        let cases = [
+            ("---\ntitle: a\n---\nbody", Some("a")),
+            ("---\ntitle: a\n---", Some("a")),
+            ("---\r\ntitle: a\r\n---\r\nbody", Some("a")),
+            ("\n\n---\ntitle: a\n---\nbody", Some("a")),
+            ("---\ntitle: a\n...\nbody\n---\n", Some("a")),
+            ("---  \ntitle: a\n---  \nbody", Some("a")),
+            ("---\ntitle: a\n----\nother: b\n", None),
+            ("---\ntitle: a\nbody", None),
+            ("---\n\ntitle: a\n---\nbody", None),
+            ("body\n\n---\ntitle: a\n---\n", None),
+            ("----\ntitle: a\n---\n", None),
+            ("", None),
+        ];
+        let title = |metadata: Result<serde_yaml_ng::Value, _>| {
+            metadata
+                .ok()
+                .and_then(|m| Some(m.get("title")?.as_str()?.to_string()))
+        };
+
+        for (contents, expected) in cases {
+            let dir = TempTree::new(fs_tree! {
+                "doc.md" => contents,
+            })
+            .await
+            .unwrap();
+
+            let (_, full) = read_markdown_file(&dir.join("doc.md")).await.unwrap();
+            assert_eq!(title(full).as_deref(), expected, "full: {contents:?}");
+
+            let header = read_metadata_header(&dir.join("doc.md")).await.unwrap();
+            assert_eq!(title(header).as_deref(), expected, "header: {contents:?}");
+        }
     }
 }
