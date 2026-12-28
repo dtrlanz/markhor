@@ -1,0 +1,460 @@
+use std::{
+    fmt,
+    hash::{Hash, Hasher},
+    marker::PhantomData,
+};
+
+use sha2::{Digest, Sha256};
+
+use super::{Comp, ComponentKind, Extension};
+use crate::{chat::ChatModel, chunking::Chunker, embedding::EmbeddingModel};
+
+const MAX_KEY_ALIAS_LEN: usize = 32;
+const HASH_HEX_LEN: usize = 16;
+
+/// Placeholder type argument of the umbrella `Id`, which covers every component kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnyComponent;
+
+/// Component kinds that `Id` can be specialised to.
+pub trait FingerprintKind: 'static {
+    const COMPONENT_KIND: ComponentKind;
+    fn key(comp: &Comp<Self>) -> String;
+}
+
+impl FingerprintKind for dyn Chunker {
+    const COMPONENT_KIND: ComponentKind = ComponentKind::Chunker;
+
+    fn key(comp: &Comp<Self>) -> String {
+        comp.config_key()
+    }
+}
+
+impl FingerprintKind for dyn ChatModel {
+    const COMPONENT_KIND: ComponentKind = ComponentKind::ChatModel;
+
+    fn key(comp: &Comp<Self>) -> String {
+        comp.model_name().to_string()
+    }
+}
+
+impl FingerprintKind for dyn EmbeddingModel {
+    const COMPONENT_KIND: ComponentKind = ComponentKind::EmbeddingModel;
+
+    fn key(comp: &Comp<Self>) -> String {
+        comp.model_name().to_string()
+    }
+}
+
+/// Id of a component of kind `T`, or of an extension when `T` is `dyn Extension`.
+///
+/// `T` guarantees the kind at compile time. The default `AnyComponent` is the umbrella type
+/// for heterogeneous collections of components.
+///
+/// The extension URI, extension name, and key are stored concatenated in one boxed string,
+/// with offsets marking the boundaries.
+pub struct Id<T: ?Sized = AnyComponent> {
+    text: Box<str>,
+    uri_end: usize,
+    name_end: usize,
+    /// `None` for extensions.
+    kind: Option<ComponentKind>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: ?Sized> Id<T> {
+    fn new(extension: &dyn Extension, key: &str, kind: Option<ComponentKind>) -> Self {
+        let (uri, name) = (extension.uri(), extension.name());
+        Self {
+            text: [uri, name, key].concat().into(),
+            uri_end: uri.len(),
+            name_end: uri.len() + name.len(),
+            kind,
+            _marker: PhantomData,
+        }
+    }
+
+    fn retype<U: ?Sized>(self) -> Id<U> {
+        Id {
+            text: self.text,
+            uri_end: self.uri_end,
+            name_end: self.name_end,
+            kind: self.kind,
+            _marker: PhantomData,
+        }
+    }
+
+    fn extension_uri(&self) -> &str {
+        &self.text[..self.uri_end]
+    }
+
+    fn extension_name(&self) -> &str {
+        &self.text[self.uri_end..self.name_end]
+    }
+
+    fn key(&self) -> &str {
+        &self.text[self.name_end..]
+    }
+
+    fn hash_hex(&self, kind: &str) -> String {
+        let mut hasher = Sha256::new();
+        for field in [
+            self.extension_uri().as_bytes(),
+            kind.as_bytes(),
+            self.key().as_bytes(),
+        ] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+        hasher.finalize()[..HASH_HEX_LEN / 2]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+impl<T: ?Sized> Clone for Id<T> {
+    fn clone(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            uri_end: self.uri_end,
+            name_end: self.name_end,
+            kind: self.kind,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: ?Sized> fmt::Debug for Id<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Id")
+            .field("extension_uri", &self.extension_uri())
+            .field("extension_name", &self.extension_name())
+            .field("key", &self.key())
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl<T: ?Sized> PartialEq for Id<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.extension_uri() == other.extension_uri()
+            && self.key() == other.key()
+            && self.kind == other.kind
+    }
+}
+
+impl<T: ?Sized> Eq for Id<T> {}
+
+impl<T: ?Sized> Hash for Id<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.extension_uri().hash(state);
+        self.key().hash(state);
+        self.kind.hash(state);
+    }
+}
+
+impl<T: FingerprintKind + ?Sized> From<&Comp<T>> for Id<T> {
+    fn from(comp: &Comp<T>) -> Self {
+        Self::new(&**comp.extension(), &T::key(comp), Some(T::COMPONENT_KIND))
+    }
+}
+
+impl<T: FingerprintKind + ?Sized> From<Id<T>> for Id {
+    fn from(id: Id<T>) -> Self {
+        id.retype()
+    }
+}
+
+impl<T: FingerprintKind + ?Sized> From<&Comp<T>> for Id {
+    fn from(comp: &Comp<T>) -> Self {
+        Id::<T>::from(comp).into()
+    }
+}
+
+impl<T: FingerprintKind + ?Sized> TryFrom<Id> for Id<T> {
+    type Error = TryFromIdError;
+
+    fn try_from(id: Id) -> Result<Self, Self::Error> {
+        match id.kind {
+            Some(found) if found == T::COMPONENT_KIND => Ok(id.retype()),
+            found => Err(TryFromIdError {
+                expected: T::COMPONENT_KIND,
+                found,
+            }),
+        }
+    }
+}
+
+impl From<&dyn Extension> for Id<dyn Extension> {
+    fn from(extension: &dyn Extension) -> Self {
+        Self::new(extension, "", None)
+    }
+}
+
+impl<T: ?Sized> Id<T> {
+    /// `None` for extensions.
+    pub fn kind(&self) -> Option<ComponentKind> {
+        self.kind
+    }
+
+    /// Readable, filesystem-safe alias that includes a hash, so distinct ids are very
+    /// unlikely to share one.
+    ///
+    /// Format: `{extension name}-{kind}-{key}-{hash}`, where the
+    /// key is truncated and the hash is derived from the full URI, kind, and
+    /// key. Empty parts are omitted, so extensions get `{extension name}-{hash}`.
+    pub fn hashed_alias(&self) -> String {
+        let kind = self.kind.map(|t| t.to_string()).unwrap_or_default();
+        let readable = join_parts([
+            slug(self.extension_name()),
+            kind.clone(),
+            truncate_slug(self.key(), MAX_KEY_ALIAS_LEN),
+        ]);
+        format!("{readable}-{}", self.hash_hex(&kind))
+    }
+
+    /// Readable, filesystem-safe alias without a kind tag or hash. It is lossy: distinct
+    /// ids can produce the same alias, so callers must check for collisions before using
+    /// it as a key.
+    ///
+    /// Format: `{extension name}-{key}`, or just the extension name if the
+    /// key is empty.
+    pub fn lossy_alias(&self) -> String {
+        let alias = join_parts([slug(self.extension_name()), slug(self.key())]);
+        if alias.is_empty() {
+            self.kind
+                .map_or_else(|| "extension".to_string(), |t| t.to_string())
+        } else {
+            alias
+        }
+    }
+}
+
+/// Error from converting an `Id` to a more specific kind.
+#[derive(Debug)]
+pub struct TryFromIdError {
+    pub expected: ComponentKind,
+    /// `None` if the id is for an extension.
+    pub found: Option<ComponentKind>,
+}
+
+impl fmt::Display for TryFromIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.found {
+            Some(found) => write!(f, "expected a {} id, found a {found} id", self.expected),
+            None => write!(f, "expected a {} id, found an extension id", self.expected),
+        }
+    }
+}
+
+impl std::error::Error for TryFromIdError {}
+
+/// Lowercase ASCII alphanumerics; every other run of characters becomes a single `-`.
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_slug(s: &str, max_len: usize) -> String {
+    let mut out = slug(s);
+    out.truncate(max_len);
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn join_parts(parts: impl IntoIterator<Item = String>) -> String {
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        chunking::ChunkerError, embedding::test_utils::MockEmbedderExtension,
+        extension::TryIntoComp,
+    };
+    use async_trait::async_trait;
+    use std::ops::Range;
+
+    struct ConfigChunker(String);
+
+    impl Chunker for ConfigChunker {
+        fn chunk(&self, _source_text: &str) -> Result<Vec<Range<usize>>, ChunkerError> {
+            Ok(vec![])
+        }
+
+        fn config_key(&self) -> String {
+            self.0.clone()
+        }
+    }
+
+    #[derive(Clone)]
+    struct ConfigExtension {
+        uri: &'static str,
+        config: String,
+    }
+
+    #[async_trait]
+    impl Extension for ConfigExtension {
+        fn uri(&self) -> &str {
+            self.uri
+        }
+
+        fn name(&self) -> &str {
+            "Config Chunker"
+        }
+
+        fn description(&self) -> &str {
+            "Chunker with a configurable config key"
+        }
+
+        fn chunkers(&self) -> Vec<Box<dyn Chunker>> {
+            vec![Box::new(ConfigChunker(self.config.clone()))]
+        }
+    }
+
+    fn config_chunker(uri: &'static str, config: &str) -> Comp<dyn Chunker> {
+        TryIntoComp(ConfigExtension {
+            uri,
+            config: config.to_string(),
+        })
+        .try_into()
+        .unwrap()
+    }
+
+    fn chunker_id(uri: &'static str, config: &str) -> Id {
+        let typed = Id::<dyn Chunker>::from(&config_chunker(uri, config));
+        typed.into()
+    }
+
+    #[test]
+    fn configs_of_one_extension_get_different_aliases() {
+        let a = chunker_id("markhor://test/chunker", "5");
+        let b = chunker_id("markhor://test/chunker", "10");
+
+        assert_ne!(a, b);
+        assert_ne!(a.hashed_alias(), b.hashed_alias());
+        assert_ne!(a.lossy_alias(), b.lossy_alias());
+    }
+
+    #[test]
+    fn same_name_different_uri_shares_lossy_alias_but_not_hashed() {
+        let a = chunker_id("markhor://test/a", "5");
+        let b = chunker_id("markhor://test/b", "5");
+
+        assert_eq!(a.lossy_alias(), b.lossy_alias());
+        assert_ne!(a.hashed_alias(), b.hashed_alias());
+    }
+
+    #[test]
+    fn lossy_alias_is_name_and_key() {
+        let with_config = chunker_id("markhor://test/chunker", "10");
+        let without_config = chunker_id("markhor://test/chunker", "");
+
+        assert_eq!(with_config.lossy_alias(), "config-chunker-10");
+        assert_eq!(without_config.lossy_alias(), "config-chunker");
+    }
+
+    #[test]
+    fn hashed_alias_is_filesystem_safe_and_bounded() {
+        let config = format!("Some/Odd Config: v1.2 {}", "x".repeat(300));
+        let id = chunker_id("markhor://test/chunker", &config);
+        let alias = id.hashed_alias();
+
+        assert!(
+            alias
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "unexpected characters in {alias}"
+        );
+        assert!(alias.len() < 100, "alias too long: {alias}");
+        assert!(alias.starts_with("config-chunker-chunker-some-odd-config-v1-2-"));
+    }
+
+    #[test]
+    fn embedding_id_uses_model_name_as_key() {
+        let embedder: Comp<dyn EmbeddingModel> = TryIntoComp(MockEmbedderExtension::new(vec!["a"]))
+            .try_into()
+            .unwrap();
+        let typed = Id::<dyn EmbeddingModel>::from(&embedder);
+        let id: Id = typed.into();
+
+        assert_eq!(id.kind(), Some(ComponentKind::EmbeddingModel));
+        assert_eq!(id.lossy_alias(), "mock-embedder-mock");
+    }
+
+    #[test]
+    fn downcast_round_trips_and_rejects_wrong_type() {
+        let chunker = config_chunker("markhor://test/chunker", "5");
+        let typed = Id::<dyn Chunker>::from(&chunker);
+        let umbrella: Id = typed.clone().into();
+
+        assert_eq!(
+            Id::<dyn Chunker>::try_from(umbrella.clone()).unwrap(),
+            typed
+        );
+
+        let err = Id::<dyn ChatModel>::try_from(umbrella).unwrap_err();
+        assert_eq!(err.expected, ComponentKind::ChatModel);
+        assert_eq!(err.found, Some(ComponentKind::Chunker));
+    }
+
+    #[test]
+    fn different_kinds_with_same_uri_and_key_are_distinct() {
+        let chunker = chunker_id("markhor://embedder/mock", "mock");
+        let embedder_comp: Comp<dyn EmbeddingModel> =
+            TryIntoComp(MockEmbedderExtension::new(vec!["a"]))
+                .try_into()
+                .unwrap();
+        let embedder = Id::from(&embedder_comp);
+
+        assert_ne!(chunker, embedder);
+    }
+
+    fn extension_id(uri: &'static str) -> Id<dyn Extension> {
+        let extension = ConfigExtension {
+            uri,
+            config: String::new(),
+        };
+        Id::<dyn Extension>::from(&extension as &dyn Extension)
+    }
+
+    #[test]
+    fn extension_alias_omits_kind_and_key() {
+        let id = extension_id("markhor://test/ext");
+        let alias = id.hashed_alias();
+
+        assert_eq!(id.kind(), None);
+        assert_eq!(id.lossy_alias(), "config-chunker");
+        let hash = alias
+            .strip_prefix("config-chunker-")
+            .expect("hashed alias starts with the extension name");
+        assert_eq!(hash.len(), HASH_HEX_LEN);
+    }
+
+    #[test]
+    fn extensions_with_same_name_differ_only_in_hashed_alias() {
+        let a = extension_id("markhor://test/a");
+        let b = extension_id("markhor://test/b");
+
+        assert_eq!(a.lossy_alias(), b.lossy_alias());
+        assert_ne!(a.hashed_alias(), b.hashed_alias());
+    }
+}

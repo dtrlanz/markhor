@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::result::Result;
 use std::vec::Vec;
 
-use markhor_core::chunking::{ChunkData, Chunker, ChunkerError};
+use markhor_core::chunking::{Chunker, ChunkerError};
 
 /// A simple chunker that splits text into chunks based on a maximum character count,
 /// with optional character overlap between consecutive chunks.
@@ -58,7 +58,7 @@ impl PlainTextChunker {
 
 // Implement the Chunker trait for PlainTextChunker
 impl Chunker for PlainTextChunker {
-    fn chunk(&self, source_text: &str) -> Result<Vec<ChunkData>, ChunkerError> {
+    fn chunk(&self, source_text: &str) -> Result<Vec<Range<usize>>, ChunkerError> {
         let mut chunks = Vec::new();
         let mut current_byte_start = 0;
         let text_len = source_text.len();
@@ -92,11 +92,7 @@ impl Chunker for PlainTextChunker {
             }
 
             // Add the chunk data for the identified range
-            chunks.push(ChunkData {
-                text_range: current_byte_start..chunk_end_byte_exclusive,
-                heading_path: None, // Simple plain text doesn't have headings
-                token_count: None,  // No tokenization done here
-            });
+            chunks.push(current_byte_start..chunk_end_byte_exclusive);
 
             // Calculate the start of the *next* chunk. This is `stride` characters from current_byte_start.
             // Use char_indices().nth(stride) to get the byte offset relative to current_byte_start
@@ -123,6 +119,10 @@ impl Chunker for PlainTextChunker {
 
         Ok(chunks)
     }
+
+    fn config_key(&self) -> String {
+        format!("{}", self.chunk_size())
+    }
 }
 
 // --- Tests ---
@@ -135,9 +135,9 @@ mod tests {
         fn get_text<'a>(&self, source_text: &'a str) -> &'a str;
     }
 
-    impl GetChunkText for ChunkData {
+    impl GetChunkText for Range<usize> {
         fn get_text<'a>(&self, source_text: &'a str) -> &'a str {
-            &source_text[self.text_range.clone()]
+            &source_text[self.clone()]
         }
     }
 
@@ -187,7 +187,7 @@ mod tests {
         let text = "Short text."; // 11 chars, 11 bytes
         let chunks = chunker.chunk(text).unwrap();
         assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].text_range, 0..11);
+        assert_eq!(chunks[0], 0..11);
         assert_eq!(chunks[0].get_text(text), "Short text.");
     }
 
@@ -198,7 +198,7 @@ mod tests {
         let text = "Short text."; // 11 chars, 11 bytes
         let chunks = chunker.chunk(text).unwrap();
         assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].text_range, 0..11);
+        assert_eq!(chunks[0], 0..11);
         assert_eq!(chunks[0].get_text(text), "Short text.");
     }
 
@@ -208,7 +208,7 @@ mod tests {
         let text = "Hello world"; // 11 chars, 11 bytes
         let chunks = chunker.chunk(text).unwrap();
         assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].text_range, 0..11);
+        assert_eq!(chunks[0], 0..11);
         assert_eq!(chunks[0].get_text(text), "Hello world");
     }
 
@@ -218,7 +218,7 @@ mod tests {
         let text = "Hello world"; // 11 chars, 11 bytes
         let chunks = chunker.chunk(text).unwrap();
         assert_eq!(chunks.len(), 1); // Still one chunk
-        assert_eq!(chunks[0].text_range, 0..11);
+        assert_eq!(chunks[0], 0..11);
         assert_eq!(chunks[0].get_text(text), "Hello world");
     }
 
@@ -228,9 +228,9 @@ mod tests {
         let text = "abcde12345vwxyz"; // 15 chars, 15 bytes
         let chunks = chunker.chunk(text).unwrap();
         assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].text_range, 0..5);
-        assert_eq!(chunks[1].text_range, 5..10);
-        assert_eq!(chunks[2].text_range, 10..15);
+        assert_eq!(chunks[0], 0..5);
+        assert_eq!(chunks[1], 5..10);
+        assert_eq!(chunks[2], 10..15);
         assert_eq!(chunks[0].get_text(text), "abcde");
         assert_eq!(chunks[1].get_text(text), "12345");
         assert_eq!(chunks[2].get_text(text), "vwxyz");
@@ -252,63 +252,36 @@ mod tests {
         println!("Chunks: {:?}", chunks);
         assert_eq!(chunks.len(), 5);
 
-        assert_eq!(chunks[0].text_range, 0..10);
+        assert_eq!(chunks[0], 0..10);
         assert_eq!(chunks[0].get_text(text), "abcdefghij");
 
-        assert_eq!(chunks[1].text_range, 7..17);
+        assert_eq!(chunks[1], 7..17);
         assert_eq!(chunks[1].get_text(text), "hijklmnopq");
 
-        assert_eq!(chunks[2].text_range, 14..24);
+        assert_eq!(chunks[2], 14..24);
         assert_eq!(chunks[2].get_text(text), "opqrstuvwx");
 
-        assert_eq!(chunks[3].text_range, 21..31);
+        assert_eq!(chunks[3], 21..31);
         assert_eq!(chunks[3].get_text(text), "vwxyz12345");
 
-        assert_eq!(chunks[4].text_range, 28..36);
+        assert_eq!(chunks[4], 28..36);
         assert_eq!(chunks[4].get_text(text), "34567890");
 
         // Verify specific byte boundaries using char_indices
-        assert_eq!(
-            text.char_indices().nth(0).unwrap().0,
-            chunks[0].text_range.start
-        ); // start of 1st char
-        assert_eq!(
-            text.char_indices().nth(10).unwrap().0,
-            chunks[0].text_range.end
-        ); // start of 11th char
+        assert_eq!(text.char_indices().nth(0).unwrap().0, chunks[0].start); // start of 1st char
+        assert_eq!(text.char_indices().nth(10).unwrap().0, chunks[0].end); // start of 11th char
 
-        assert_eq!(
-            text.char_indices().nth(7).unwrap().0,
-            chunks[1].text_range.start
-        ); // start of 8th char (stride 7 from 0)
-        assert_eq!(
-            text.char_indices().nth(17).unwrap().0,
-            chunks[1].text_range.end
-        ); // start of 18th char (10 chars from 8th char)
+        assert_eq!(text.char_indices().nth(7).unwrap().0, chunks[1].start); // start of 8th char (stride 7 from 0)
+        assert_eq!(text.char_indices().nth(17).unwrap().0, chunks[1].end); // start of 18th char (10 chars from 8th char)
 
-        assert_eq!(
-            text.char_indices().nth(14).unwrap().0,
-            chunks[2].text_range.start
-        ); // start of 15th char (stride 7 from 7)
-        assert_eq!(
-            text.char_indices().nth(24).unwrap().0,
-            chunks[2].text_range.end
-        ); // start of 25th char (10 chars from 15th char)
+        assert_eq!(text.char_indices().nth(14).unwrap().0, chunks[2].start); // start of 15th char (stride 7 from 7)
+        assert_eq!(text.char_indices().nth(24).unwrap().0, chunks[2].end); // start of 25th char (10 chars from 15th char)
 
-        assert_eq!(
-            text.char_indices().nth(21).unwrap().0,
-            chunks[3].text_range.start
-        ); // start of 22nd char (stride 7 from 14)
-        assert_eq!(
-            text.char_indices().nth(31).unwrap().0,
-            chunks[3].text_range.end
-        ); // start of 32nd char (10 chars from 22nd char)
+        assert_eq!(text.char_indices().nth(21).unwrap().0, chunks[3].start); // start of 22nd char (stride 7 from 14)
+        assert_eq!(text.char_indices().nth(31).unwrap().0, chunks[3].end); // start of 32nd char (10 chars from 22nd char)
 
-        assert_eq!(
-            text.char_indices().nth(28).unwrap().0,
-            chunks[4].text_range.start
-        ); // start of 29th char (stride 7 from 21)
-        assert_eq!(chunks[4].text_range.end, text.len()); // last chunk ends at string end
+        assert_eq!(text.char_indices().nth(28).unwrap().0, chunks[4].start); // start of 29th char (stride 7 from 21)
+        assert_eq!(chunks[4].end, text.len()); // last chunk ends at string end
     }
 
     #[test]
@@ -320,11 +293,11 @@ mod tests {
         assert_eq!(chunks.len(), 2);
 
         // "你好世" -> chars 0,1,2. Starts char 0 (byte 0). Ends before char 3 ('界'). Char 3 ('界') starts at byte 9. Range 0..9
-        assert_eq!(chunks[0].text_range, 0..9);
+        assert_eq!(chunks[0], 0..9);
         assert_eq!(chunks[0].get_text(text), "你好世");
 
         // Next chunk starts at byte 9. "界👋🌍" -> chars 3,4,5. Starts char 3 (byte 9). Ends before char 6 (end of string). String ends at byte 20. Range 9..20
-        assert_eq!(chunks[1].text_range, 9..20);
+        assert_eq!(chunks[1], 9..20);
         assert_eq!(chunks[1].get_text(text), "界👋🌍");
     }
 
@@ -344,10 +317,10 @@ mod tests {
         let chunks = chunker.chunk(text).unwrap();
         assert_eq!(chunks.len(), 2);
 
-        assert_eq!(chunks[0].text_range, 0..16);
+        assert_eq!(chunks[0], 0..16);
         assert_eq!(chunks[0].get_text(text), "🍎🍐🍊🍋");
 
-        assert_eq!(chunks[1].text_range, 8..24);
+        assert_eq!(chunks[1], 8..24);
         assert_eq!(chunks[1].get_text(text), "🍊🍋🍉🍇");
 
         // Verify byte boundaries using char_indices

@@ -11,9 +11,11 @@ use thiserror::Error;
 
 mod comp;
 mod extension_config;
+mod id;
 mod model_id;
 
-pub use comp::Comp;
+pub use comp::{Comp, ComponentKind};
+pub use id::{AnyComponent, FingerprintKind, Id, TryFromIdError};
 pub use extension_config::ExtensionConfig;
 pub use model_id::ModelId;
 
