@@ -832,8 +832,9 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// Returns an error if `name` is not a plain file name, or if both names the directory could have
-    /// are taken.
+    /// Returns an error if `name` is not a plain file name, if there is an attachment with that name
+    /// already, or if both names the directory could have are taken. An existing attachment is never
+    /// overwritten, since copies of a document share a directory.
     pub async fn write_attachment(
         &mut self,
         name: &str,
@@ -865,7 +866,7 @@ impl Document {
             }
         };
         let path = attachments_dir.join(name);
-        fs::write(&path, data).await?;
+        write_new_file(&path, data).await?;
         let parent = self.absolute_path.parent().unwrap();
         Ok(path.strip_prefix(parent).unwrap().to_path_buf())
     }
@@ -3855,6 +3856,27 @@ text"
             matches!(result, Err(AccessLibraryError::AttachmentNamesTaken(_))),
             "{result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn attachment_of_copied_note_does_not_overwrite_the_original() {
+        const NOTE: &str = "---\nattachments: note_files\n---\ntext";
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => NOTE,
+            "copy.md" => NOTE,
+            "note_files" => {
+                "a.png" => "original",
+            },
+        })
+        .await
+        .unwrap();
+        let mut copy = open_doc(&dir, "copy.md").await;
+        let result = copy.write_attachment("a.png", b"new").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::FileAlreadyExists(_))),
+            "{result:?}"
+        );
+        assert_eq!(read_file(&dir, "note_files/a.png").await, "original");
     }
 
     #[tokio::test]
