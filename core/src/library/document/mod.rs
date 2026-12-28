@@ -11,7 +11,6 @@ use std::{
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, instrument, trace, warn};
-use uuid::Uuid;
 
 use crate::{
     chunking::{Chunker, ChunkerError},
@@ -142,10 +141,6 @@ impl Document {
     /// Returns the collection owning this document.
     pub fn collection(&self) -> &Collection {
         &self.collection
-    }
-
-    pub fn id(&self) -> &Uuid {
-        &self.metadata.id
     }
 
     pub fn tags(&self) -> impl Iterator<Item = &Tag> {
@@ -387,9 +382,13 @@ impl Document {
             // because it is not a valid mapping, it becomes part of the text.
             if is_markdown(&self.absolute_path)
                 && let (block, rest) = front_matter::split(&content)
-                && let Ok(Value::Mapping(_)) = front_matter::parse(block)
+                && let Ok(Value::Mapping(mut fields)) = front_matter::parse(block)
             {
                 text = rest;
+                for own_field in ["mime", "doc_parts", "required_permissions"] {
+                    fields.remove(own_field);
+                }
+                self.metadata.other_fields = fields;
             }
             if !text.is_empty() {
                 let loaded = self.text.get_mut().expect("new documents start with text");
@@ -546,12 +545,7 @@ impl Document {
 
         // Check the metadata after reading the text, not before. This way, if permissions are
         // tightened before restricted text is written, that text is never returned.
-        let (mut metadata, storage) =
-            resolve_metadata(&self.absolute_path, &self.collection).await?;
-        if storage == Storage::Inferred && self.storage == Storage::Inferred {
-            // Without stored metadata, the ID is generated anew each time.
-            metadata.id = self.metadata.id;
-        }
+        let (metadata, storage) = resolve_metadata(&self.absolute_path, &self.collection).await?;
         if metadata != self.metadata || storage != self.storage {
             return Err(AccessLibraryError::ChangedOnDisk(
                 self.absolute_path.clone(),
@@ -1017,7 +1011,6 @@ async fn write_markdown_file<T: Serialize + ?Sized>(
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DocumentMetadata {
-    pub id: Uuid,
     #[serde(with = "mime_serde")]
     pub mime: Mime,
     #[serde(default)]
@@ -1032,7 +1025,6 @@ pub struct DocumentMetadata {
 impl DocumentMetadata {
     pub fn new(mime: Mime, required_permissions: &[Permission]) -> Self {
         Self {
-            id: Uuid::new_v4(),
             mime,
             doc_parts: Default::default(),
             required_permissions: required_permissions.to_vec(),
@@ -1058,14 +1050,11 @@ impl DocumentMetadata {
     /// Checks if the document metadata that could be inferred correctly.
     ///
     /// Tests whether the metadata that would be inferred given the provided path and default
-    /// permissions (e.g., when creating a new document) matches the existing metadata. The document
-    /// ID is ignored since this can never be inferred.
+    /// permissions (e.g., when creating a new document) matches the existing metadata.
     ///
     /// This method is useful when testing whether metadata needs to be saved to avoid data loss.
     pub fn inferrable(&self, path: &Path, default_permissions: &[Permission]) -> bool {
-        let mut inferred = Self::from_path(path, default_permissions);
-        inferred.id = self.id; // ID should not affect inferrability
-        inferred == *self
+        Self::from_path(path, default_permissions) == *self
     }
 }
 
@@ -1075,7 +1064,6 @@ impl DocumentMetadata {
 /// can be recognized and given the collection default. Such metadata must never load as unrestricted.
 #[derive(Deserialize)]
 struct DocumentMetadataFile {
-    id: Uuid,
     #[serde(with = "mime_serde")]
     mime: Mime,
     #[serde(default)]
@@ -1113,7 +1101,6 @@ impl DocumentMetadataFile {
             }
         };
         Ok(DocumentMetadata {
-            id: self.id,
             mime: self.mime,
             doc_parts: self.doc_parts,
             required_permissions,
@@ -1211,7 +1198,7 @@ mod tests {
             .unwrap();
         assert_eq!(doc.path(), "doc2.md");
         assert_eq!(doc.collection(), &collection);
-        assert_eq!(doc.metadata.id, metadata.id);
+        assert_eq!(doc.metadata, metadata);
         assert_eq!(
             doc.text().await.unwrap().export(&mut None).as_deref(),
             Some("foo")
@@ -1459,6 +1446,18 @@ mod tests {
 
         assert_ne!(initial_text_hash, updated_text_hash);
         assert_ne!(initial_doc_hash, updated_doc_hash);
+    }
+
+    #[tokio::test]
+    async fn doc_hash_is_stable_without_metadata() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let first = open_doc(&dir, "doc.md").await.doc_hash().await.unwrap();
+        let second = open_doc(&dir, "doc.md").await.doc_hash().await.unwrap();
+        assert_eq!(first, second);
     }
 
     #[tokio::test]
@@ -1715,8 +1714,10 @@ mod tests {
     #[test_log::test]
     async fn markdown_with_integrated_metadata() {
         let dir = TempTree::new(fs_tree! {
-            "doc.md" => "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nrequired_permissions: []\n---\nhello world",
-        }).await.unwrap();
+            "doc.md" => "---\nmime: text/markdown\nrequired_permissions: []\n---\nhello world",
+        })
+        .await
+        .unwrap();
         let collection = Collection::open(&dir).await.unwrap();
 
         // Load document
@@ -1728,10 +1729,7 @@ mod tests {
             doc.text().await.unwrap().export(&mut None).as_deref(),
             Some("hello world")
         );
-        assert_eq!(
-            doc.metadata.id,
-            Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()
-        );
+        assert!(doc.permissions_required().is_empty());
 
         // Save document
         doc.save().await.unwrap();
@@ -1740,7 +1738,7 @@ mod tests {
         let content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         assert_eq!(
             content,
-            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nrequired_permissions: []\n---\nhello world"
+            "---\nmime: text/markdown\nrequired_permissions: []\n---\nhello world"
         );
     }
 
@@ -1779,7 +1777,7 @@ mod tests {
     async fn csv_with_sidecar() {
         let dir = TempTree::new(fs_tree! {
             "doc.csv" => "a,b,c\n1,2,3",
-            "doc.md" => "---\nsidecar_for: csv\ntext: source\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/csv\nrequired_permissions: []\n---\n",
+            "doc.md" => "---\nsidecar_for: csv\ntext: source\nmime: text/csv\nrequired_permissions: []\n---\n",
         }).await.unwrap();
         let collection = Collection::open(&dir).await.unwrap();
 
@@ -1792,10 +1790,7 @@ mod tests {
             doc.text().await.unwrap().export(&mut None).as_deref(),
             Some("a,b,c\n1,2,3")
         );
-        assert_eq!(
-            doc.metadata.id,
-            Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()
-        );
+        assert!(doc.permissions_required().is_empty());
 
         // Save document
         doc.save().await.unwrap();
@@ -1806,7 +1801,7 @@ mod tests {
         let metadata = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         assert_eq!(
             metadata,
-            "---\nsidecar_for: csv\ntext: source\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/csv\nrequired_permissions: []\n---\n"
+            "---\nsidecar_for: csv\ntext: source\nmime: text/csv\nrequired_permissions: []\n---\n"
         );
     }
 
@@ -1843,7 +1838,7 @@ mod tests {
     async fn pdf_with_metadata_without_text() {
         let dir = TempTree::new(fs_tree! {
             "doc.pdf" => "%PDF-1.4\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF",
-            "doc.md" => "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nrequired_permissions: []\n---\n",
+            "doc.md" => "---\nsidecar_for: pdf\ntext: sidecar\nmime: application/pdf\nrequired_permissions: []\n---\n",
         }).await.unwrap();
         let collection = Collection::open(&dir).await.unwrap();
 
@@ -1853,10 +1848,7 @@ mod tests {
             .unwrap();
         assert_eq!(doc.path(), "doc.pdf");
         assert_eq!(doc.text().await.unwrap().export(&mut None), None);
-        assert_eq!(
-            doc.metadata.id,
-            Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()
-        );
+        assert!(doc.permissions_required().is_empty());
 
         // Save document
         doc.save().await.unwrap();
@@ -1870,7 +1862,7 @@ mod tests {
         let metadata = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         assert_eq!(
             metadata,
-            "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nrequired_permissions: []\n---\n"
+            "---\nsidecar_for: pdf\ntext: sidecar\nmime: application/pdf\nrequired_permissions: []\n---\n"
         );
     }
 
@@ -1879,7 +1871,7 @@ mod tests {
     async fn pdf_with_text_and_metadata() {
         let dir = TempTree::new(fs_tree! {
             "doc.pdf" => "%PDF-1.4\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF",
-            "doc.md" => "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nrequired_permissions: []\n---\nHello world",
+            "doc.md" => "---\nsidecar_for: pdf\ntext: sidecar\nmime: application/pdf\nrequired_permissions: []\n---\nHello world",
         }).await.unwrap();
         let collection = Collection::open(&dir).await.unwrap();
 
@@ -1892,10 +1884,7 @@ mod tests {
             doc.text().await.unwrap().export(&mut None).as_deref(),
             Some("Hello world")
         );
-        assert_eq!(
-            doc.metadata.id,
-            Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()
-        );
+        assert!(doc.permissions_required().is_empty());
 
         // Save document
         doc.save().await.unwrap();
@@ -1909,7 +1898,7 @@ mod tests {
         let metadata = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
         assert_eq!(
             metadata,
-            "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\nrequired_permissions: []\n---\nHello world"
+            "---\nsidecar_for: pdf\ntext: sidecar\nmime: application/pdf\nrequired_permissions: []\n---\nHello world"
         );
     }
 
@@ -1965,7 +1954,7 @@ mod tests {
         let reopened = Document::open(collection, &dir.join("doc.md"))
             .await
             .unwrap();
-        assert_eq!(reopened.id(), doc.id());
+        assert_eq!(reopened.metadata(), doc.metadata());
         assert_eq!(
             reopened.text().await.unwrap().export(&mut None).as_deref(),
             Some("Hello world")
@@ -2022,7 +2011,7 @@ mod tests {
         let reopened = Document::open(collection, &dir.join("scan.png"))
             .await
             .unwrap();
-        assert_eq!(reopened.id(), doc.id());
+        assert_eq!(reopened.metadata(), doc.metadata());
     }
 
     #[tokio::test]
@@ -2096,7 +2085,7 @@ mod tests {
     #[test_log::test]
     async fn unknown_permission_name_is_an_error() {
         let dir = TempTree::new(fs_tree! {
-            "doc.md" => "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nrequired_permissions: [no-such-permission]\n---\nhello",
+            "doc.md" => "---\nmime: text/markdown\nrequired_permissions: [no-such-permission]\n---\nhello",
         })
         .await
         .unwrap();
@@ -2131,7 +2120,7 @@ mod tests {
     #[test_log::test]
     async fn legacy_metadata_without_permissions_gets_collection_default() {
         let dir = TempTree::new(fs_tree! {
-            "doc.md" => "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\n---\nhello world",
+            "doc.md" => "---\nmime: text/markdown\n---\nhello world",
         })
         .await
         .unwrap();
@@ -2241,9 +2230,7 @@ mod tests {
 
     /// Contents of a Markdown file with its metadata in front matter.
     fn markdown_file(permission: &str, text: &str) -> String {
-        format!(
-            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nrequired_permissions: [{permission}]\n---\n{text}"
-        )
+        format!("---\nmime: text/markdown\nrequired_permissions: [{permission}]\n---\n{text}")
     }
 
     /// Contents of a sidecar. The text is in the source file if that is a text file.
@@ -2254,7 +2241,7 @@ mod tests {
             "sidecar"
         };
         format!(
-            "---\nsidecar_for: {extension}\ntext: {location}\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: {mime}\nrequired_permissions: [{permission}]\n---\n{text}"
+            "---\nsidecar_for: {extension}\ntext: {location}\nmime: {mime}\nrequired_permissions: [{permission}]\n---\n{text}"
         )
     }
 
@@ -2561,7 +2548,6 @@ mod tests {
         let dir = TempTree::new(fs_tree! {
             "doc.pdf" => PDF,
             "doc.md" => "---
-id: 123e4567-e89b-12d3-a456-426614174000
 mime: application/pdf
 sidecar_for: pdf
 text: sidecar
@@ -2745,9 +2731,9 @@ two
         let path_as_extension = sidecar_file("../secret.pdf", PDF_MIME, "public", "");
         let no_text_location =
             sidecar_file("pdf", PDF_MIME, "public", "").replace("text: sidecar\n", "");
-        let no_id = "---\nsidecar_for: pdf\ntext: sidecar\n---\n".to_string();
+        let no_mime = "---\nsidecar_for: pdf\ntext: sidecar\n---\n".to_string();
 
-        for sidecar in [broken_yaml, path_as_extension, no_text_location, no_id] {
+        for sidecar in [broken_yaml, path_as_extension, no_text_location, no_mime] {
             let dir = TempTree::new(fs_tree! {
                 "foo.pdf" => PDF,
                 "foo.md" => { sidecar.clone() },
@@ -2786,7 +2772,6 @@ two
             "page.md" => "---
 sidecar_for: html
 text: sidecar
-id: 123e4567-e89b-12d3-a456-426614174000
 mime: text/html
 required_permissions: [public]
 ---
@@ -2828,7 +2813,7 @@ hello",
 
         let doc = create_doc(&dir, "foo.pdf").await.unwrap();
         assert_eq!(read_file(&dir, "foo.md").await, "my note");
-        assert_eq!(open_doc(&dir, "foo.pdf").await.id(), doc.id());
+        assert_eq!(open_doc(&dir, "foo.pdf").await.metadata(), doc.metadata());
         assert!(dir.join("foo.pdf.md").exists());
     }
 
@@ -2871,7 +2856,7 @@ hello",
         doc.save().await.unwrap();
 
         let reopened = open_doc(&dir, "foo.pdf").await;
-        assert_eq!(reopened.id(), doc.id());
+        assert_eq!(reopened.metadata(), doc.metadata());
         assert_eq!(read_text(&reopened).await.as_deref(), Some("text"));
         assert_eq!(fs::read(dir.join("foo.pdf")).await.unwrap(), PDF);
     }
@@ -3013,14 +2998,13 @@ tags: [a, b]
 
     #[tokio::test]
     async fn saving_without_changes_keeps_formatting_of_own_front_matter() {
-        let contents = "---\r\ntags: [a, b] # comment\r\nrequired_permissions: [public]\r\nmime: 'text/markdown'\r\nid: 123e4567-e89b-12d3-a456-426614174000\r\n---\r\n\r\ntext\r\n";
+        let contents = "---\r\ntags: [a, b] # comment\r\nrequired_permissions: [public]\r\nmime: 'text/markdown'\r\n---\r\n\r\ntext\r\n";
         assert_eq!(save_unchanged(contents).await, contents);
     }
 
     #[tokio::test]
     async fn saving_without_changes_does_not_add_metadata() {
-        let contents =
-            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\n---\ntext";
+        let contents = "---\nmime: text/markdown\n---\ntext";
         assert_eq!(save_unchanged(contents).await, contents);
     }
 
@@ -3032,7 +3016,6 @@ required_permissions: [public]
 text: sidecar
 sidecar_for: pdf
 mime: application/pdf
-id: 123e4567-e89b-12d3-a456-426614174000
 ---
 
 text
@@ -3086,7 +3069,7 @@ text
         for contents in [
             NOTE_WITH_FOREIGN_FRONT_MATTER,
             "---\ntitle: a: b\n---\n\n# Heading\n",
-            "---\r\nid: 123e4567-e89b-12d3-a456-426614174000\r\nmime: text/markdown\r\ntags: [a, b]\r\n---\r\n\r\n# Heading\r\n",
+            "---\r\nmime: text/markdown\r\ntags: [a, b]\r\n---\r\n\r\n# Heading\r\n",
         ] {
             let dir = TempTree::new(fs_tree! {
                 "doc.md" => contents,
@@ -3130,7 +3113,6 @@ text
         let dir = TempTree::new(fs_tree! {
             "doc.md" => "---
 # note to self
-id: 123e4567-e89b-12d3-a456-426614174000
 mime: text/markdown
 required_permissions:
 - public
@@ -3151,7 +3133,6 @@ text",
             read_file(&dir, "doc.md").await,
             "---
 # note to self
-id: 123e4567-e89b-12d3-a456-426614174000
 mime: text/markdown
 required_permissions:
 - on-device
@@ -3160,6 +3141,26 @@ tags: [a, b] # mine
 ---
 
 text"
+        );
+    }
+
+    #[tokio::test]
+    async fn id_from_earlier_versions_is_kept() {
+        let contents = "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nrequired_permissions: [public]\n---\ntext";
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => contents,
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+        assert_eq!(doc.permissions_required(), &[PUBLIC]);
+
+        doc.text().await.unwrap();
+        doc.metadata.required_permissions = Vec::new();
+        doc.save().await.unwrap();
+        assert_eq!(
+            read_file(&dir, "doc.md").await,
+            contents.replace("[public]", "[]")
         );
     }
 
@@ -3200,7 +3201,7 @@ text"
         assert_eq!(content.matches("---\n").count(), 2);
 
         let reopened = open_doc(&dir, "doc.md").await;
-        assert_eq!(reopened.id(), doc.id());
+        assert_eq!(reopened.metadata(), doc.metadata());
         assert_eq!(reopened.permissions_required(), &[PUBLIC]);
         assert_eq!(read_text(&reopened).await, read_text(&doc).await);
     }
@@ -3219,7 +3220,7 @@ text"
                 .unwrap();
 
             let reopened = open_doc(&dir, "doc.md").await;
-            assert_eq!(reopened.id(), doc.id());
+            assert_eq!(reopened.metadata(), doc.metadata());
             assert_eq!(read_text(&reopened).await.as_deref(), Some(contents));
         }
     }

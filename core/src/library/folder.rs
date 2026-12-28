@@ -289,7 +289,7 @@ mod tests {
     async fn listing_skips_bad_documents() {
         let dir = TempTree::new(fs_tree! {
             "good.md" => "hello",
-            "bad.md" => "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\nrequired_permissions: [no-such-permission]\n---\nhello",
+            "bad.md" => "---\nmime: text/markdown\nrequired_permissions: [no-such-permission]\n---\nhello",
             "broken.md" => b"\xff\xfe",
         })
         .await
@@ -310,7 +310,8 @@ mod tests {
 
     #[tokio::test]
     async fn listing_includes_notes_but_not_sidecars() {
-        const SIDECAR: &str = "---\nsidecar_for: pdf\ntext: sidecar\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: application/pdf\n---\ntext";
+        const SIDECAR: &str =
+            "---\nsidecar_for: pdf\ntext: sidecar\nmime: application/pdf\n---\ntext";
         let dir = TempTree::new(fs_tree! {
             "foo.pdf" => b"%PDF",
             "foo.md" => SIDECAR,

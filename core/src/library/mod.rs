@@ -78,9 +78,6 @@ pub enum AccessLibraryError {
     #[error("Unknown permission {name:?} in metadata of {path}")]
     UnknownPermission { name: String, path: PathBuf },
 
-    #[error("Invalid ID: {0}")]
-    InvalidId(String),
-
     #[error("Metadata changed on disk since the document was opened: {0}")]
     ChangedOnDisk(PathBuf),
 

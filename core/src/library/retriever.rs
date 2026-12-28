@@ -7,7 +7,6 @@ use std::{
 
 use thiserror::Error;
 use tracing::{debug, error, instrument, trace};
-use uuid::Uuid;
 
 use crate::{
     chunking::Chunker,
@@ -22,7 +21,7 @@ use crate::{
 pub struct Retriever {
     collection: Collection,
     scope: Scope,
-    docs: HashMap<Uuid, IncludedDoc>,
+    docs: HashMap<PathBuf, IncludedDoc>,
     chunker: Comp<dyn Chunker>,
     embedder: Comp<dyn EmbeddingModel>,
     embeddings: VectorView,
@@ -56,19 +55,16 @@ impl Retriever {
                 }
             };
             trace!("Found doc {} with hash {:?}", doc.path().display(), hash);
-            doc_map.insert(
-                *doc.id(),
-                IncludedDoc::OnDisk(hash, doc.path().to_path_buf()),
-            );
+            doc_map.insert(doc.path().to_path_buf(), IncludedDoc::OnDisk(hash));
             loaded_docs.push((doc, hash));
         }
 
-        let doc_ids: Vec<_> = loaded_docs
+        let doc_versions: Vec<_> = loaded_docs
             .iter()
-            .map(|(doc, hash)| (*doc.id(), *hash))
+            .map(|(doc, hash)| (doc.path().to_path_buf(), *hash))
             .collect();
 
-        let view = match vector_store.select(doc_ids.iter().copied()).await {
+        let view = match vector_store.select(doc_versions.iter().cloned()).await {
             Ok(view) => {
                 debug!("All documents found in vector store");
                 view
@@ -79,7 +75,7 @@ impl Retriever {
                 let (tx, rx) = tokio::sync::mpsc::channel(100);
                 let mut tasks = Vec::new();
                 for (doc, hash) in loaded_docs {
-                    if missing_set.contains(&(*doc.id(), hash)) {
+                    if missing_set.contains(&(doc.path().to_path_buf(), hash)) {
                         debug!(
                             "Doc {} is missing from vector store, generating vectors",
                             doc.path().display()
@@ -102,7 +98,7 @@ impl Retriever {
                 debug!("All missing document vectors generated and inserted into vector store");
 
                 // TODO: consider adjusting type or signature to reduce monomorphization
-                vector_store.select(doc_ids).await.unwrap()
+                vector_store.select(doc_versions).await.unwrap()
             }
         };
 
@@ -176,12 +172,13 @@ impl Retriever {
         // TODO: load docs concurrently
         let mut output = Vec::new();
         for r in results {
-            let doc = match self.docs.get(&r.doc_id).unwrap() {
+            let doc = match self.docs.get(&r.doc_path).unwrap() {
                 IncludedDoc::InMemory(doc) => {
                     assert_eq!(doc.doc_hash().await?, r.doc_hash);
                     doc.clone()
                 }
-                IncludedDoc::OnDisk(hash, path) => {
+                IncludedDoc::OnDisk(hash) => {
+                    let path = &r.doc_path;
                     assert_eq!(hash, &r.doc_hash);
                     trace!("Loading doc {} from disk for top-k result", path.display());
                     let mut doc = self.collection.document(path).await?;
@@ -210,7 +207,7 @@ pub enum RetrieveTopKError {
 
 enum IncludedDoc {
     InMemory(Arc<Document>),
-    OnDisk(HashValue, PathBuf),
+    OnDisk(HashValue),
 }
 
 #[derive(Debug, Error)]
@@ -311,6 +308,37 @@ mod tests {
         let results = retriever.top_k(query, 10).await.unwrap();
         let paths: Vec<_> = results.iter().map(|(doc, ..)| doc.path()).collect();
         assert_eq!(paths, [std::path::Path::new("good.txt")]);
+    }
+
+    #[tokio::test]
+    async fn copied_document_is_found_separately() {
+        const NOTE: &str =
+            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\n---\nThe cat sat.";
+        let dir = TempTree::new(fs_tree! {
+            "copy.md" => NOTE,
+            "note.md" => NOTE,
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let scope = Scope::from(collection.root());
+        let chunker = TryIntoComp(FixedSizeChunkerExtension::new(28))
+            .try_into()
+            .unwrap();
+        let embedder: Comp<dyn EmbeddingModel> =
+            TryIntoComp(MockEmbedderExtension::new(vec!["the", "cat"]))
+                .try_into()
+                .unwrap();
+        let query = embedder.embed(&["The cat sat."]).await.unwrap().remove(0);
+
+        let retriever = Retriever::new(collection, scope, chunker, embedder)
+            .await
+            .unwrap();
+
+        let results = retriever.top_k(query, 10).await.unwrap();
+        let mut names: Vec<_> = results.iter().map(|(doc, ..)| doc.name()).collect();
+        names.sort();
+        assert_eq!(names, ["copy", "note"]);
     }
 
     #[tokio::test]

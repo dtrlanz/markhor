@@ -1,11 +1,11 @@
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
+    path::PathBuf,
     sync::Arc,
 };
 
 use tokio::sync::{RwLock, mpsc::Receiver};
-use uuid::Uuid;
 
 use crate::{
     embedding::Embedding,
@@ -52,7 +52,7 @@ impl VectorStore {
         let mut idx = 0;
         while idx < docs.len() {
             let doc_id = DocVersionId {
-                id: docs[idx].id().clone(),
+                path: docs[idx].path().to_path_buf(),
                 hash: docs[idx].doc_hash().await?,
                 filter: PrelimFilter {}, // dummy value
             };
@@ -70,7 +70,7 @@ impl VectorStore {
         let docs = data
             .docs
             .iter()
-            .map(|(doc, idx)| (doc.id, doc.hash, *idx))
+            .map(|(doc, idx)| (doc.path.clone(), doc.hash, *idx))
             .collect();
         VectorView {
             data: self.data.clone(),
@@ -85,7 +85,7 @@ impl VectorStore {
         // TODO: filter concurrently
         for (doc, idx) in data.docs.iter() {
             if filter_fn(doc).await {
-                results.push((doc.id, doc.hash, *idx));
+                results.push((doc.path.clone(), doc.hash, *idx));
             }
         }
         VectorView {
@@ -95,23 +95,23 @@ impl VectorStore {
         }
     }
 
-    pub async fn select<I: IntoIterator<Item = (Uuid, HashValue)>>(
+    pub async fn select<I: IntoIterator<Item = (PathBuf, HashValue)>>(
         &self,
-        doc_ids: I,
-    ) -> Result<VectorView, Vec<(Uuid, HashValue)>> {
+        docs: I,
+    ) -> Result<VectorView, Vec<(PathBuf, HashValue)>> {
         let data = self.data.read().await;
         let mut results = Vec::new();
         let mut missing = Vec::new();
-        for (id, hash) in doc_ids {
-            let doc_id = DocVersionId {
-                id,
+        for (path, hash) in docs {
+            let doc_version = DocVersionId {
+                path,
                 hash,
                 filter: PrelimFilter {}, // dummy value
             };
-            if let Some(idx) = data.docs.get(&doc_id) {
-                results.push((id, hash, *idx));
+            if let Some(idx) = data.docs.get(&doc_version) {
+                results.push((doc_version.path, hash, *idx));
             } else {
-                missing.push((id, hash));
+                missing.push((doc_version.path, hash));
             }
         }
         if missing.is_empty() {
@@ -168,7 +168,7 @@ impl VectorData {
 
 pub struct VectorView {
     data: Arc<RwLock<VectorData>>,
-    docs: Vec<(Uuid, HashValue, usize)>,
+    docs: Vec<(PathBuf, HashValue, usize)>,
     min_threshold: f32,
 }
 
@@ -177,13 +177,13 @@ impl VectorView {
         // lots of ways to improve efficiency here, but this is the simplest to implement for now
         let data = self.data.read().await;
         let mut results = Vec::new();
-        for (doc_id, doc_hash, doc_idx) in self.docs.iter() {
+        for (doc_path, doc_hash, doc_idx) in self.docs.iter() {
             for chunk in data.doc_chunks[*doc_idx].iter() {
                 let vector = &data.vectors[chunk.vector_idx];
                 let similarity = query_vector.similarity(vector).unwrap();
                 if similarity >= self.min_threshold {
                     results.push(SearchResult {
-                        doc_id: *doc_id,
+                        doc_path: doc_path.clone(),
                         doc_hash: *doc_hash,
                         chunk_idx: chunk.idx.clone(),
                         similarity,
@@ -226,8 +226,8 @@ impl VectorView {
 
 #[derive(Debug, Clone)]
 pub struct DocVersionId {
-    // Uniquely identifies document.
-    pub id: Uuid,
+    // Path of the document within its collection.
+    pub path: PathBuf,
     // Uniquely identifies version of document. This important when the vector store contains
     // multiple versions of the same document.
     pub hash: HashValue,
@@ -238,7 +238,7 @@ pub struct DocVersionId {
 impl DocVersionId {
     pub async fn from_document(document: &Document) -> Result<Self, AccessLibraryError> {
         Ok(DocVersionId {
-            id: document.id().clone(),
+            path: document.path().to_path_buf(),
             hash: document.doc_hash().await?,
             filter: PrelimFilter::from(document),
         })
@@ -247,7 +247,7 @@ impl DocVersionId {
 
 impl PartialEq for DocVersionId {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.hash == other.hash
+        self.path == other.path && self.hash == other.hash
     }
 }
 
@@ -255,7 +255,7 @@ impl Eq for DocVersionId {}
 
 impl Hash for DocVersionId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
+        self.path.hash(state);
         self.hash.hash(state);
     }
 }
@@ -268,7 +268,7 @@ struct ChunkEntry {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchResult {
-    pub doc_id: Uuid,
+    pub doc_path: PathBuf,
     pub doc_hash: HashValue,
     pub chunk_idx: ChunkIdx,
     pub similarity: f32,
@@ -333,7 +333,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         tx.send((
             DocVersionId {
-                id: Uuid::new_v4(),
+                path: "doc1.txt".into(),
                 hash: HashValue::from("doc1"),
                 filter: PrelimFilter {},
             },
@@ -343,7 +343,7 @@ mod tests {
         .unwrap();
         tx.send((
             DocVersionId {
-                id: Uuid::new_v4(),
+                path: "doc2.txt".into(),
                 hash: HashValue::from("doc2"),
                 filter: PrelimFilter {},
             },
