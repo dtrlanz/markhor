@@ -33,6 +33,8 @@ pub use tag::Tag;
 const SIDECAR_EXTENSION: &str = "md";
 const ATTACHMENTS_DIR: &str = "attachments";
 const COLLECTION_CONFIG_DIR: &str = ".markhor";
+/// Inside the config directory. Everything in it can be rebuilt.
+const CACHE_DIR: &str = "cache";
 const COLLECTION_METADATA_FILENAME: &str = "collection.yaml";
 
 #[derive(Debug, Error)]

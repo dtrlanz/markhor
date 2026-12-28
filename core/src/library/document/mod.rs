@@ -878,7 +878,7 @@ impl Document {
         assert_ne!(name, "", "Attachment name cannot be empty");
         let mut path = self.attachment_path_raw(name);
         let file_name = path.file_name().unwrap().to_str().unwrap();
-        // Leading dots are reserved for cache files
+        // Leading dots are reserved, since caches used to be stored here
         if file_name.starts_with(".") {
             // Escape with additional dot
             path.set_file_name(format!(".{}", file_name));
@@ -1247,6 +1247,7 @@ mod tests {
     use crate::extension::TryIntoComp;
     use crate::library::document::text::PartData;
     use crate::library::fs_test_utils::{TempTree, fs_tree};
+    use crate::library::{CACHE_DIR, COLLECTION_CONFIG_DIR};
     use crate::markdown::{ToMarkdown, WITH_MILESTONES};
     use crate::permissions::{ON_DEVICE, PUBLIC};
     use crate::{chunking::test_chunker::FixedSizeChunkerExtension, embedding::Embedding};
@@ -1294,6 +1295,7 @@ mod tests {
     #[tokio::test]
     async fn iter_chunks() {
         let dir = TempTree::new(fs_tree! {
+            COLLECTION_CONFIG_DIR => {},
             "doc.md" => "hello world",
         })
         .await
@@ -1488,6 +1490,7 @@ mod tests {
     #[tokio::test]
     async fn chunked_text_reports_unreadable_chunk_cache() {
         let dir = TempTree::new(fs_tree! {
+            COLLECTION_CONFIG_DIR => {},
             "doc.md" => "hello world",
         })
         .await
@@ -1496,10 +1499,13 @@ mod tests {
             .try_into()
             .unwrap();
         // Corrupt the chunk cache file that the chunker would load from
-        let cache_dir = dir.join(ATTACHMENTS_DIR).join("doc.md");
+        let cache_dir = dir
+            .join(COLLECTION_CONFIG_DIR)
+            .join(CACHE_DIR)
+            .join("doc.md");
         std::fs::create_dir_all(&cache_dir).unwrap();
         let alias = crate::extension::Id::<dyn Chunker>::from(&chunker).lossy_alias();
-        std::fs::write(cache_dir.join(format!(".{alias}.json")), "not json").unwrap();
+        std::fs::write(cache_dir.join(format!("{alias}.json")), "not json").unwrap();
 
         let collection = Collection::open(&dir).await.unwrap();
         let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
@@ -1658,15 +1664,14 @@ mod tests {
     #[test_log::test]
     async fn save_chunk_cache() {
         let dir = TempTree::new(fs_tree! {
-            "doc.md" => "hello world",
+            COLLECTION_CONFIG_DIR => {},
+            "folder" => {
+                "doc.md" => "hello world",
+            },
         })
         .await
         .unwrap();
-        let collection = Collection::open(&dir).await.unwrap();
-        let mut doc = Document::open(collection.clone(), &dir.join("doc.md"))
-            .await
-            .unwrap();
-
+        let mut doc = open_doc(&dir, "folder/doc.md").await;
         let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
             .try_into()
             .unwrap();
@@ -1675,14 +1680,38 @@ mod tests {
 
         doc.save(OnTextConflict::Fail).await.unwrap();
 
-        let attachments = dir.join(ATTACHMENTS_DIR).join("doc.md");
-        let saved: cache::ChunkCache = serde_json::from_slice(
-            &fs::read(attachments.join(format!(".{}.json", id.lossy_alias())))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let path = format!(
+            "{COLLECTION_CONFIG_DIR}/{CACHE_DIR}/folder/doc.md/{}.json",
+            id.lossy_alias()
+        );
+        let saved: cache::ChunkCache = serde_json::from_str(&read_file(&dir, &path).await).unwrap();
         assert!(saved.is_for(&id));
+        assert!(!dir.join("folder").join(ATTACHMENTS_DIR).exists());
+    }
+
+    #[tokio::test]
+    async fn chunk_cache_is_not_saved_in_plain_folder() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "hello world",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        doc.chunked_text(&chunker).await.unwrap();
+
+        doc.save(OnTextConflict::Fail).await.unwrap();
+
+        let names: Vec<_> = std::fs::read_dir(dir.join(""))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["doc.md"]);
+        // Still available in memory
+        let id = Id::<dyn Chunker>::from(&chunker);
+        assert_eq!(doc.loaded_text(&id).unwrap().chunks().count(), 3);
     }
 
     #[tokio::test]

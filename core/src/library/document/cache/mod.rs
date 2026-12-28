@@ -9,38 +9,45 @@ use tokio::fs;
 use crate::{
     chunking::Chunker,
     extension,
-    library::{ATTACHMENTS_DIR, Collection},
+    library::{CACHE_DIR, COLLECTION_CONFIG_DIR, Collection},
 };
 pub(crate) use chunks::{ChunkCache, ChunkData};
 
 mod chunks;
 
 fn chunk_cache_path(cache_dir: &Path, chunker_alias: &str) -> PathBuf {
-    cache_dir.join(format!(".{}.json", chunker_alias))
+    cache_dir.join(format!("{}.json", chunker_alias))
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct Cache {
-    cache_dir: PathBuf,
-    chunks: HashMap<extension::Id<dyn Chunker>, (PathBuf, ChunkCache)>,
+    /// `None` if the cache is only kept in memory.
+    cache_dir: Option<PathBuf>,
+    /// Caches with the files they are stored in, if any.
+    chunks: HashMap<extension::Id<dyn Chunker>, (Option<PathBuf>, ChunkCache)>,
 }
 
 impl Cache {
+    /// Creates the cache of the document at `doc_path`, which must be inside the collection.
+    ///
+    /// It is stored in the collection's config directory, under the path of the document. If there
+    /// is no config directory, nothing is stored, so that using a plain folder does not add files
+    /// to it.
     pub async fn new(doc_path: &Path, collection: &Collection) -> Self {
-        let cache_dir = if !collection.is_persistent().await || true {
-            //     .../collection/doc.md
-            doc_path
-                // .../collection/attachments
-                .with_file_name(ATTACHMENTS_DIR)
-                // .../collection/attachments/doc.md
-                .join(doc_path.file_name().unwrap())
+        let cache_dir = if collection.is_persistent().await {
+            let rel_path = doc_path
+                .strip_prefix(collection.path())
+                .expect("document should be inside its collection");
+            // .../collection/.markhor/cache/folder/doc.md
+            let config_dir = collection.path().join(COLLECTION_CONFIG_DIR);
+            Some(config_dir.join(CACHE_DIR).join(rel_path))
         } else {
-            unimplemented!("Configurable cache directory not implemented yet")
+            None
         };
         Cache::with_cache_dir(cache_dir)
     }
 
-    fn with_cache_dir(cache_dir: PathBuf) -> Self {
+    fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {
         Self {
             cache_dir,
             chunks: HashMap::new(),
@@ -55,14 +62,22 @@ impl Cache {
         &mut self,
         chunker_id: extension::Id<dyn Chunker>,
     ) -> io::Result<&mut ChunkCache> {
-        let lossy_path = chunk_cache_path(&self.cache_dir, &chunker_id.lossy_alias());
-        let lossy_taken = self.chunks.values().any(|(path, _)| *path == lossy_path);
+        let Some(cache_dir) = &self.cache_dir else {
+            let entry = self.chunks.entry(chunker_id);
+            let (_, cache) = entry.or_insert_with_key(|id| (None, ChunkCache::new(id)));
+            return Ok(cache);
+        };
+        let lossy_path = chunk_cache_path(cache_dir, &chunker_id.lossy_alias());
+        let lossy_taken = self
+            .chunks
+            .values()
+            .any(|(path, _)| path.as_ref() == Some(&lossy_path));
 
         match self.chunks.entry(chunker_id) {
             Entry::Occupied(entry) => Ok(&mut entry.into_mut().1),
             Entry::Vacant(entry) => {
                 let chunker_id = entry.key();
-                let hashed_path = chunk_cache_path(&self.cache_dir, &chunker_id.hashed_alias());
+                let hashed_path = chunk_cache_path(cache_dir, &chunker_id.hashed_alias());
                 let candidates = if lossy_taken {
                     vec![hashed_path]
                 } else {
@@ -74,13 +89,13 @@ impl Cache {
                             let cache: ChunkCache = serde_json::from_slice(&bytes)
                                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                             if cache.is_for(chunker_id) {
-                                return Ok(&mut entry.insert((path, cache)).1);
+                                return Ok(&mut entry.insert((Some(path), cache)).1);
                             }
                             // File belongs to another chunker; try the next candidate.
                         }
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
                             let cache = ChunkCache::new(chunker_id);
-                            return Ok(&mut entry.insert((path, cache)).1);
+                            return Ok(&mut entry.insert((Some(path), cache)).1);
                         }
                         Err(e) => return Err(e),
                     }
@@ -105,11 +120,15 @@ impl Cache {
     }
 
     pub async fn save(&self) -> io::Result<()> {
+        let Some(cache_dir) = &self.cache_dir else {
+            return Ok(());
+        };
         if self.chunks.is_empty() {
             return Ok(());
         }
-        fs::create_dir_all(&self.cache_dir).await?;
+        fs::create_dir_all(cache_dir).await?;
         for (path, chunk_cache) in self.chunks.values() {
+            let Some(path) = path else { continue };
             let bytes = serde_json::to_vec(chunk_cache).map_err(io::Error::other)?;
             fs::write(path, bytes).await?;
         }
@@ -168,7 +187,7 @@ mod tests {
     }
 
     fn json_path(dir: &Path, alias: &str) -> PathBuf {
-        dir.join(format!(".{alias}.json"))
+        dir.join(format!("{alias}.json"))
     }
 
     fn read_chunk_cache(path: &Path) -> ChunkCache {
@@ -179,7 +198,7 @@ mod tests {
     async fn save_writes_chunk_cache_under_lossy_alias() {
         let dir = tempdir().unwrap();
         let id = chunker_id(FixedSizeChunkerExtension::new(5));
-        let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
+        let mut cache = Cache::with_cache_dir(Some(dir.path().to_path_buf()));
 
         cache.chunks(id.clone()).await.unwrap();
         cache.save().await.unwrap();
@@ -195,7 +214,7 @@ mod tests {
         let text_data: TextData = [PartData::new("a", "hello world")].into_iter().collect();
         let chunker = fixed_size_comp();
 
-        let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
+        let mut cache = Cache::with_cache_dir(Some(dir.path().to_path_buf()));
         cache
             .chunks(id.clone())
             .await
@@ -204,7 +223,7 @@ mod tests {
             .unwrap();
         cache.save().await.unwrap();
 
-        let mut reloaded = Cache::with_cache_dir(dir.path().to_path_buf());
+        let mut reloaded = Cache::with_cache_dir(Some(dir.path().to_path_buf()));
         let loaded = reloaded.chunks(id).await.unwrap();
         assert!(loaded.is_valid(&text_data.view()));
         assert_eq!(loaded.part("a").len(), 3);
@@ -222,7 +241,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
+        let mut cache = Cache::with_cache_dir(Some(dir.path().to_path_buf()));
         cache.chunks(id.clone()).await.unwrap();
         cache.save().await.unwrap();
 
@@ -240,7 +259,7 @@ mod tests {
         assert_eq!(a.lossy_alias(), b.lossy_alias());
         assert_ne!(a.hashed_alias(), b.hashed_alias());
 
-        let mut cache = Cache::with_cache_dir(dir.path().to_path_buf());
+        let mut cache = Cache::with_cache_dir(Some(dir.path().to_path_buf()));
         cache.chunks(a.clone()).await.unwrap();
         cache.chunks(b.clone()).await.unwrap();
         cache.save().await.unwrap();
