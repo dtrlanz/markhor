@@ -40,15 +40,13 @@ pub struct Document {
     collection: Collection,
 
     /// Loaded on first use, see [`Self::load_text`]
-    text: tokio::sync::OnceCell<TextData>,
+    text: tokio::sync::OnceCell<LoadedText>,
 
     /// Like `metadata`, must match the files on disk until the text is loaded. Code that modifies
     /// either has to load the text first.
     storage: Storage,
     metadata: DocumentMetadata,
     metadata_hash: OnceLock<HashValue>,
-    /// What is on disk, as far as we know. Not set until the text is loaded.
-    saved: OnceLock<SavedState>,
     cache: Cache,
 }
 
@@ -62,6 +60,14 @@ enum Storage {
     /// Not stored but inferred from the path and the collection. The text is in the source file if
     /// that is a text file, and otherwise there is none.
     Inferred,
+}
+
+/// The text of a document, together with what was on disk when it was last loaded or saved.
+#[derive(Debug, Clone)]
+struct LoadedText {
+    current: TextData,
+    /// `None` while a new document is being created and has not been saved yet.
+    saved: Option<SavedState>,
 }
 
 /// The state of a document when it was last loaded or saved, used to save only what has changed.
@@ -155,14 +161,15 @@ impl Document {
     /// metadata has changed since the document was opened. The latter can be resolved by opening
     /// the document again.
     pub async fn text(&self) -> Result<Text<'_>, AccessLibraryError> {
-        Ok(self.text.get_or_try_init(|| self.load_text()).await?.view())
+        let text = self.text.get_or_try_init(|| self.load_text()).await?;
+        Ok(text.current.view())
     }
 
     /// Returns the text for editing, loading it on first use. Fails like [`Self::text`].
     pub async fn text_mut(&mut self) -> Result<TextMut<'_>, AccessLibraryError> {
         self.text().await?;
         let text = self.text.get_mut().expect("text was just loaded");
-        Ok(text.view_mut())
+        Ok(text.current.view_mut())
     }
 
     /// Chunks the document text with `chunker` and returns the text with access to its chunks.
@@ -170,9 +177,9 @@ impl Document {
         &mut self,
         chunker: &Comp<dyn Chunker>,
     ) -> Result<Text<'_, &mut cache::ChunkCache>, ChunkDocumentError> {
-        let text = self.text.get_or_try_init(|| self.load_text()).await?.view();
+        let text = self.text.get_or_try_init(|| self.load_text()).await?;
         let chunk_cache = self.cache.chunks(chunker.into()).await?;
-        Ok(text.with_chunks(chunk_cache, chunker)?)
+        Ok(text.current.view().with_chunks(chunk_cache, chunker)?)
     }
 
     /// Returns the text with read-only access to chunks previously created by [`Self::chunked_text`]
@@ -186,6 +193,7 @@ impl Document {
             .text
             .get()
             .ok_or(GetChunkedTextError::CacheNotLoaded)?
+            .current
             .view();
         let chunk_cache = self
             .cache
@@ -348,11 +356,14 @@ impl Document {
         let mut doc = Self {
             absolute_path,
             collection,
-            text: TextData::new().into(),
+            text: LoadedText {
+                current: TextData::new(),
+                saved: None,
+            }
+            .into(),
             storage: Storage::Inferred,
             metadata,
             metadata_hash: Default::default(),
-            saved: Default::default(),
             cache,
         };
         let result = match written {
@@ -381,7 +392,8 @@ impl Document {
                 text = rest;
             }
             if !text.is_empty() {
-                self.text.get_mut().unwrap().import(Some(text), None);
+                let loaded = self.text.get_mut().expect("new documents start with text");
+                loaded.current.import(Some(text), None);
             }
         }
         if is_markdown(&self.absolute_path) {
@@ -434,7 +446,7 @@ impl Document {
             TextLocation::Sidecar => content.push_str(&text_export.unwrap_or_default()),
             // The source file is not written here, so changes to the text remain unsaved
             TextLocation::Source => {
-                if let Some(saved) = self.saved.get() {
+                if let Some(saved) = self.saved() {
                     saved_text = saved.text;
                 }
             }
@@ -456,13 +468,23 @@ impl Document {
         Ok(export)
     }
 
-    /// Records that the current metadata and the text with the given hash are on disk.
+    /// What is on disk, as far as we know. `None` if the document has not been saved yet. The text
+    /// must have been loaded.
+    fn saved(&self) -> Option<&SavedState> {
+        let text = self.text.get().expect("text should have been loaded");
+        text.saved.as_ref()
+    }
+
+    /// Records that the current metadata and the text with the given hash are on disk. The text
+    /// must have been loaded.
     fn set_saved(&mut self, text: HashValue) {
-        self.saved = OnceLock::from(SavedState {
+        let saved = SavedState {
             text,
             metadata: self.metadata.clone(),
             storage: self.storage.clone(),
-        });
+        };
+        let text = self.text.get_mut().expect("text should have been loaded");
+        text.saved = Some(saved);
     }
 
     /// Opens an existing document. Only its metadata is read; the text is loaded on first use.
@@ -493,7 +515,6 @@ impl Document {
             storage,
             metadata,
             metadata_hash: Default::default(),
-            saved: Default::default(),
             cache,
         })
     }
@@ -503,7 +524,7 @@ impl Document {
     /// Fails if the metadata is no longer what it was when the document was opened. Otherwise, text
     /// that has become restricted since then could be accessed under the old permissions.
     #[instrument(skip(self), level = "debug", err)]
-    async fn load_text(&self) -> Result<TextData, AccessLibraryError> {
+    async fn load_text(&self) -> Result<LoadedText, AccessLibraryError> {
         let content = match &self.storage {
             Storage::Sidecar {
                 path,
@@ -537,19 +558,18 @@ impl Document {
             ));
         }
 
-        let mut text = TextData::new();
-        text.import(content.as_deref(), self.metadata.doc_parts.as_deref());
-
-        let export = text.export(&mut self.metadata.doc_parts.clone());
-        // Remember what is on disk, so that `save` can tell what has changed. `set` only fails if
-        // there is a value already, which cannot be the case, since `saved` is never set before the
-        // text is loaded.
-        let _ = self.saved.set(SavedState {
+        let mut current = TextData::new();
+        current.import(content.as_deref(), self.metadata.doc_parts.as_deref());
+        let export = current.export(&mut self.metadata.doc_parts.clone());
+        let saved = SavedState {
             text: HashValue::from(&export.unwrap_or_default()),
             metadata: self.metadata.clone(),
             storage: self.storage.clone(),
-        });
-        Ok(text)
+        };
+        Ok(LoadedText {
+            current,
+            saved: Some(saved),
+        })
     }
 
     /// Writes changes to disk.
@@ -564,7 +584,7 @@ impl Document {
         // so that a failure cannot overwrite the stored text.
         let text = self.export_text().await?.unwrap_or_default();
         let text_hash = HashValue::from(&text);
-        let saved = self.saved.get();
+        let saved = self.saved();
         let text_changed = saved.is_none_or(|saved| saved.text != text_hash);
         let metadata_changed = saved
             .is_none_or(|saved| saved.metadata != self.metadata || saved.storage != self.storage);
@@ -678,7 +698,7 @@ impl Document {
             });
         }
 
-        let creating = self.saved.get().is_none();
+        let creating = self.saved().is_none();
         let block = if self.storage == Storage::Inferred {
             block.to_string()
         } else if !front_matter::is_present(&metadata)
@@ -713,7 +733,7 @@ impl Document {
                 .map(|value| value.as_mapping().cloned().unwrap_or_default())
         };
         let new = to_mapping(&self.metadata)?;
-        let old = match self.saved.get() {
+        let old = match self.saved() {
             Some(saved) if saved.storage == self.storage => to_mapping(&saved.metadata)?,
             _ => {
                 let mut fields: Vec<_> = new.into_iter().map(|(k, v)| (k, Some(v))).collect();
@@ -1462,6 +1482,7 @@ mod tests {
         doc.text
             .get_mut()
             .unwrap()
+            .current
             .import(Some("Hello world"), None);
 
         // Save
@@ -1494,6 +1515,7 @@ mod tests {
         doc.text
             .get_mut()
             .unwrap()
+            .current
             .import(Some("Hello world"), None);
 
         // Save
@@ -1533,6 +1555,7 @@ mod tests {
         doc.text
             .get_mut()
             .unwrap()
+            .current
             .import(Some("Hello world"), None);
 
         // Save
@@ -1612,7 +1635,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        doc.text = text.into();
+        doc.text.get_mut().unwrap().current = text;
 
         // Save
         doc.save().await.unwrap();
@@ -1927,6 +1950,7 @@ mod tests {
         doc.text
             .get_mut()
             .unwrap()
+            .current
             .import(Some("Hello world"), None);
         doc.save().await.unwrap();
 
@@ -2192,7 +2216,11 @@ mod tests {
         // Metadata may only be changed once the text is loaded
         doc.text().await.unwrap();
         doc.metadata.required_permissions = Vec::new();
-        doc.text.get_mut().unwrap().import(Some("changed"), None);
+        doc.text
+            .get_mut()
+            .unwrap()
+            .current
+            .import(Some("changed"), None);
         let err = doc.save().await.unwrap_err();
         assert!(
             matches!(err, AccessLibraryError::PermissionsNotStorable(_)),
