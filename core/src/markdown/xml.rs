@@ -212,6 +212,23 @@ fn parse_name<'a>(s: &'a str, start_index: usize) -> Option<(Range<usize>, &'a s
     }
 }
 
+/// Escapes `value` for use as an attribute value in double quotes, so that it can be parsed again.
+pub(super) fn escape_attribute(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            // A blank line would end the tag in Markdown
+            c if c.is_control() => escaped.push_str(&format!("&#{};", u32::from(c))),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 /// Resolves XML character references (&, &#xNN;, &#NN;) within a string slice.
 /// Returns an owned CowStr because resolution creates new data.
 fn resolve_escapes(s: &str) -> CowStr<'_> {

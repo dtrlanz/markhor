@@ -112,6 +112,7 @@ impl<'a> Markdown<'a> {
         let mut attrs_str = String::new();
         for (attr_name, attr_value) in attrs {
             if let Some(attr_value) = attr_value {
+                let attr_value = xml::escape_attribute(attr_value);
                 attrs_str.push_str(&format!(" {}=\"{}\"", attr_name, attr_value));
             } else {
                 attrs_str.push_str(&format!(" {}", attr_name));
@@ -119,7 +120,10 @@ impl<'a> Markdown<'a> {
         }
         let output = format!(
             "<milestone unit=\"{}\" n=\"{}\"{} />\n{}",
-            unit, value, attrs_str, self.content
+            xml::escape_attribute(unit),
+            xml::escape_attribute(value),
+            attrs_str,
+            self.content
         );
         output
     }

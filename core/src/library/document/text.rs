@@ -674,4 +674,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn part_ids_can_contain_any_characters() {
+        for id in [
+            "Costs \"2024\" & <more>",
+            "it's",
+            "&quot;",
+            "two\n\nlines",
+            "ü",
+        ] {
+            let data: TextData = [PartData::new("1", "one"), PartData::new(id, "two")]
+                .into_iter()
+                .collect();
+            let text = data.export(&mut None).unwrap();
+            assert_eq!(parts(&import(&text)), [("1", "one"), (id, "two")], "{text}");
+        }
+    }
 }
