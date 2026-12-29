@@ -17,7 +17,11 @@ use crate::{
     extension::{Comp, Id},
     library::{
         AccessLibraryError, Collection, Folder, HashValue, ReadEntry, Tag,
-        document::{cache::Cache, sidecar::SidecarMetadata, text::TextData},
+        document::{
+            cache::Cache,
+            sidecar::SidecarMetadata,
+            text::{TextData, part_unit},
+        },
     },
     permissions::{Permission, Restricted, normalize, permission_by_name},
 };
@@ -458,10 +462,7 @@ impl Document {
     async fn export_text(&mut self) -> Result<Option<String>, AccessLibraryError> {
         let mut doc_parts = self.metadata.doc_parts.clone();
         let export = self.text().await?.export(&mut doc_parts);
-        // Only its presence matters, so don't replace one value with another
-        if doc_parts.is_some() != self.metadata.doc_parts.is_some() {
-            self.metadata.doc_parts = doc_parts;
-        }
+        self.metadata.doc_parts = doc_parts;
         Ok(export)
     }
 
@@ -551,9 +552,9 @@ impl Document {
 
         let mut current = TextData::new();
         current.import(content.as_deref(), self.metadata.doc_parts.as_deref());
-        let export = current.export(&mut self.metadata.doc_parts.clone());
         let saved = SavedState {
-            text: HashValue::from(&export.unwrap_or_default()),
+            // Exporting it now would give the same text
+            text: text_on_disk,
             text_on_disk,
             metadata: self.metadata.clone(),
         };
@@ -727,6 +728,15 @@ impl Document {
         let fields = match metadata {
             Ok(metadata) => {
                 let on_disk = DocumentMetadata::from_yaml(metadata, path)?;
+                if new_text.is_some() && changes.on_text_conflict == OnTextConflict::Fail {
+                    // How the text is divided into parts belongs to the text
+                    let on_disk = part_unit(on_disk.doc_parts.as_deref());
+                    let saved = part_unit(self.saved().metadata.doc_parts.as_deref());
+                    if on_disk != saved && on_disk != part_unit(self.metadata.doc_parts.as_deref())
+                    {
+                        return Err(AccessLibraryError::TextConflict(path.to_path_buf()));
+                    }
+                }
                 self.fields_to_save(&on_disk, path, new_text.is_some())?
             }
             Err(_) if changes.metadata => {
@@ -818,13 +828,13 @@ impl Document {
             }
             fields.push((key.clone(), value.cloned()));
         }
-        // `doc_parts` belongs to the text, so it has to match the text that will be in the file. Only
-        // its presence matters.
-        let doc_parts_changed =
-            self.metadata.doc_parts.is_some() != self.saved().metadata.doc_parts.is_some();
-        if (text_is_written || doc_parts_changed)
-            && self.metadata.doc_parts.is_some() != on_disk.doc_parts.is_some()
-        {
+        // `doc_parts` belongs to the text, so it has to match the text that will be in the file.
+        // Different values can mean the same.
+        let unit = |metadata: &DocumentMetadata| {
+            part_unit(metadata.doc_parts.as_deref()).map(str::to_string)
+        };
+        let doc_parts_changed = unit(&self.metadata) != unit(&self.saved().metadata);
+        if (text_is_written || doc_parts_changed) && unit(&self.metadata) != unit(on_disk) {
             fields.insert(0, ("doc_parts".into(), new.get("doc_parts").cloned()));
         }
         Ok(fields)
@@ -1285,6 +1295,8 @@ pub struct DocumentMetadata {
     )]
     pub mime: Option<Mime>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// If the text is divided into parts, this is the unit of the markers between them, such as
+    /// `page` for `<milestone unit="page" n="1" />`. If empty, the unit is `part`.
     pub doc_parts: Option<String>,
     /// The directory holding the document's attachments, relative to the one containing the
     /// document. Always below it, with `/` as the separator.
@@ -1892,8 +1904,6 @@ mod tests {
         doc.text().await.unwrap();
         doc.metadata.required_permissions = Some(vec![]);
 
-        // Set metadata to have multiple text parts
-        doc.metadata.doc_parts = Some("not-none".to_string());
         // Set text parts
         let text: TextData = vec![
             PartData::new("part1", "Hello"),
@@ -1908,13 +1918,9 @@ mod tests {
 
         // Check metadata file has both text parts
         let file_content = fs::read_to_string(&dir.join("doc.md")).await.unwrap();
-        let expected_metadata = serde_yaml_ng::to_string(&doc.metadata).unwrap();
         assert_eq!(
             file_content,
-            format!(
-                "---\n{}---\n<milestone unit=\"part\" n=\"part1\" />\nHello\n<milestone unit=\"part\" n=\"part2\" />\nworld\n",
-                expected_metadata
-            )
+            "---\ndoc_parts: part\nrequired_permissions: []\n---\n<milestone unit=\"part\" n=\"part1\" />\nHello\n<milestone unit=\"part\" n=\"part2\" />\nworld\n",
         );
     }
 
@@ -3989,6 +3995,48 @@ text"
 
         ours.save(OnTextConflict::Overwrite).await.unwrap();
         assert_eq!(read_file(&dir, "note.md").await, "ours");
+    }
+
+    #[tokio::test]
+    async fn dividing_the_text_differently_is_a_text_conflict() {
+        const TEXT: &str = "<milestone unit=\"page\" n=\"1\" />\none\n";
+        for on_disk in ["", "---\ndoc_parts: ''\n---\n"] {
+            let dir = TempTree::new(fs_tree! {
+                "note.md" => { format!("{on_disk}{TEXT}") },
+            })
+            .await
+            .unwrap();
+            let mut doc = open_doc(&dir, "note.md").await;
+            replace_text(&mut doc, "ours").await;
+            let theirs = format!("---\ndoc_parts: page\n---\n{TEXT}");
+            write_file(&dir, "note.md", &theirs).await;
+
+            let result = doc.save(OnTextConflict::Fail).await;
+            assert!(
+                matches!(result, Err(AccessLibraryError::TextConflict(_))),
+                "{result:?}"
+            );
+            assert_eq!(read_file(&dir, "note.md").await, theirs);
+        }
+    }
+
+    #[tokio::test]
+    async fn doc_parts_stays_as_it_is_if_text_without_markers_changes() {
+        for doc_parts in ["''", "page"] {
+            let front_matter = format!("---\ndoc_parts: {doc_parts}\n---\n");
+            let dir = TempTree::new(fs_tree! {
+                "note.md" => { format!("{front_matter}old") },
+            })
+            .await
+            .unwrap();
+            let mut doc = open_doc(&dir, "note.md").await;
+            replace_text(&mut doc, "new").await;
+            doc.save(OnTextConflict::Fail).await.unwrap();
+            assert_eq!(
+                read_file(&dir, "note.md").await,
+                format!("{front_matter}new")
+            );
+        }
     }
 
     #[tokio::test]

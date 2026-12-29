@@ -80,18 +80,20 @@ impl TextData {
         self.parts.push(PartData::new(id, content));
     }
 
-    pub(crate) fn import(&mut self, source_str: Option<&str>, keyword: Option<&str>) {
+    /// Reads a text. `doc_parts` is the metadata field, which gives the unit of the markers that
+    /// divide the text into parts, see [`part_unit`].
+    pub(crate) fn import(&mut self, source_str: Option<&str>, doc_parts: Option<&str>) {
         // Invalidate hash
         self.hash = OnceLock::new();
 
-        match (source_str, keyword) {
+        match (source_str, part_unit(doc_parts)) {
             // Text only has one part
             (Some(text), None) => {
                 self.parts = vec![PartData::new("", text)];
             }
             // Text has multiple parts divided by XML milestones
-            (Some(text), Some(_parts)) => {
-                self.parts = split_parts(text);
+            (Some(text), Some(unit)) => {
+                self.parts = split_parts(text, unit);
             }
             // No text
             (None, _) => {
@@ -100,56 +102,108 @@ impl TextData {
         }
     }
 
-    pub(crate) fn export(&self, keyword: &mut Option<String>) -> Option<String> {
+    /// Writes the text, so that importing it with the resulting value of `doc_parts` gives the same
+    /// parts. This should be the current metadata field, which is only changed if necessary.
+    pub(crate) fn export(&self, doc_parts: &mut Option<String>) -> Option<String> {
+        let current_unit = part_unit(doc_parts.as_deref());
         match &self.parts[..] {
-            [] => {
-                *keyword = None;
-                None
-            }
+            [] => None,
             [part]
                 if part.id.is_empty() && part.marker.as_deref().unwrap_or_default().is_empty() =>
             {
-                *keyword = None;
-                Some(part.content.clone() + part.end.unwrap_or_default())
+                let text = part.content.clone() + part.end.unwrap_or_default();
+                if current_unit.is_some_and(|unit| !is_undivided(&split_parts(&text, unit))) {
+                    *doc_parts = None;
+                }
+                Some(text)
             }
             parts => {
-                // Milestones are present, so `import` must split them back into parts.
-                *keyword = Some("".to_string());
-                let mut text = String::new();
-                for (idx, part) in parts.iter().enumerate() {
-                    match &part.marker {
-                        Some(marker) => text.push_str(marker),
-                        None => text.push_str(
-                            "".to_markdown(WITHOUT_XML)
-                                .prepend_milestone("part", &part.id, vec![])
-                                .as_ref(),
-                        ),
+                if let Some(unit) = current_unit {
+                    let text = join_parts(parts, unit, true);
+                    if is_same_division(&split_parts(&text, unit), parts) || !is_used(unit, parts) {
+                        return Some(text);
                     }
-                    text.push_str(&part.content);
-                    // A new marker has to be on its own line
-                    let is_before_new = parts.get(idx + 1).is_some_and(|p| p.marker.is_none());
-                    text.push_str(match part.end {
-                        Some("") if is_before_new => "\n",
-                        Some(end) => end,
-                        None => "\n",
-                    });
                 }
+                let numbered = (2..).map(|n| format!("{DEFAULT_UNIT}-{n}"));
+                let unit = std::iter::once(DEFAULT_UNIT.to_string())
+                    .chain(numbered)
+                    .find(|unit| !is_used(unit, parts))
+                    .expect("the content uses a finite number of units");
+                let text = join_parts(parts, &unit, false);
+                *doc_parts = Some(unit);
                 Some(text)
             }
         }
     }
 }
 
-/// Splits `text` at its part markers. Exporting the parts gives the same text again.
+const DEFAULT_UNIT: &str = "part";
+
+/// The unit of the markers that divide a text into parts, according to the metadata field
+/// `doc_parts`. `None` if the text is not divided.
+pub(super) fn part_unit(doc_parts: Option<&str>) -> Option<&str> {
+    // Earlier versions left the field empty
+    doc_parts.map(|unit| if unit.is_empty() { DEFAULT_UNIT } else { unit })
+}
+
+fn is_undivided(parts: &[PartData]) -> bool {
+    matches!(parts, [part] if part.marker.is_none())
+}
+
+fn is_same_division(a: &[PartData], b: &[PartData]) -> bool {
+    let content = |part: &PartData| (part.id.clone(), part.content.clone());
+    a.iter().map(content).eq(b.iter().map(content))
+}
+
+/// Whether there are markers with this unit within the content of any part.
+fn is_used(unit: &str, parts: &[PartData]) -> bool {
+    parts.iter().any(|part| {
+        let content = part.content.to_markdown(WITH_MILESTONES);
+        content.regions().any(|region| &*region.unit == unit)
+    })
+}
+
+/// Joins `parts` with markers of the given unit. If `keep_markers`, markers from the file are used as
+/// they are. Otherwise, all are written anew, but blank lines before them are kept.
+fn join_parts(parts: &[PartData], unit: &str, keep_markers: bool) -> String {
+    let new_marker = |part: &PartData| {
+        "".to_markdown(WITHOUT_XML)
+            .prepend_milestone(unit, &part.id, vec![])
+    };
+    let mut text = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        match &part.marker {
+            Some(marker) if keep_markers || marker.is_empty() => text.push_str(marker),
+            Some(marker) => {
+                text.push_str(&marker[..marker.find("<milestone").unwrap_or(0)]);
+                text.push_str(&new_marker(part));
+            }
+            None => text.push_str(&new_marker(part)),
+        }
+        text.push_str(&part.content);
+        // A new marker has to be on its own line
+        let is_before_new = parts
+            .get(idx + 1)
+            .is_some_and(|next| next.marker.is_none() || !keep_markers);
+        text.push_str(match part.end {
+            Some("") if is_before_new => "\n",
+            Some(end) => end,
+            None => "\n",
+        });
+    }
+    text
+}
+
+/// Splits `text` at the markers with the given unit. Exporting the parts gives the same text again.
 ///
 /// Text before the first marker becomes a part with an empty ID. Markers whose ID is already used
 /// are left in the text.
-fn split_parts(text: &str) -> Vec<PartData> {
+fn split_parts(text: &str, unit: &str) -> Vec<PartData> {
     // The IDs, with the positions of the markers and of the text after them
     let mut markers: Vec<(String, usize, usize)> = Vec::new();
     let mut has_intro = false;
     for region in text.to_markdown(WITH_MILESTONES).regions() {
-        if &*region.unit != "part" {
+        if &*region.unit != unit {
             continue;
         }
         let content_start = region.range.start;
@@ -259,8 +313,8 @@ impl<'a, C> Text<'a, C> {
         self.data.hash()
     }
 
-    pub(crate) fn export(&self, keyword: &mut Option<String>) -> Option<String> {
-        self.data.export(keyword)
+    pub(crate) fn export(&self, doc_parts: &mut Option<String>) -> Option<String> {
+        self.data.export(doc_parts)
     }
 }
 
@@ -639,7 +693,9 @@ mod tests {
             // Another unit
             "<milestone unit=\"part\" n=\"1\" />\n<milestone unit=\"page\" n=\"1\" />\na\n<milestone unit=\"page\" n=\"2\" />\nb\n",
         ] {
-            assert_eq!(import(text).export(&mut None).as_deref(), Some(text));
+            let mut unit = Some(String::new());
+            assert_eq!(import(text).export(&mut unit).as_deref(), Some(text));
+            assert_eq!(unit.as_deref(), Some(""));
         }
     }
 
@@ -655,6 +711,59 @@ mod tests {
         data.push_part("2", "two");
         let text = data.export(&mut None).unwrap();
         assert_eq!(parts(&import(&text)), [("1", "one"), ("2", "two")]);
+    }
+
+    fn import_with_unit(text: &str, unit: &str) -> TextData {
+        let mut data = TextData::new();
+        data.import(Some(text), Some(unit));
+        data
+    }
+
+    #[test]
+    fn text_is_divided_by_the_given_unit() {
+        let text = "<milestone unit=\"page\" n=\"1\" />\none <milestone unit=\"part\" n=\"x\" />\n<milestone unit=\"page\" n=\"2\" />\ntwo\n";
+        let data = import_with_unit(text, "page");
+        assert_eq!(
+            parts(&data),
+            [
+                ("1", "one <milestone unit=\"part\" n=\"x\" />"),
+                ("2", "two")
+            ]
+        );
+        let mut unit = Some("page".to_string());
+        assert_eq!(data.export(&mut unit).as_deref(), Some(text));
+        assert_eq!(unit.as_deref(), Some("page"));
+    }
+
+    #[test]
+    fn unit_is_part_unless_the_content_uses_it() {
+        const MARKER: &str = "<milestone unit=\"part\" n=\"9\" />";
+        for (content, expected) in [("two", "part"), (MARKER, "part-2")] {
+            let data: TextData = [PartData::new("1", "one"), PartData::new("2", content)]
+                .into_iter()
+                .collect();
+            let mut unit = None;
+            let text = data.export(&mut unit).unwrap();
+            assert_eq!(unit.as_deref(), Some(expected));
+            assert_eq!(
+                parts(&import_with_unit(&text, expected)),
+                [("1", "one"), ("2", content)]
+            );
+        }
+    }
+
+    #[test]
+    fn unit_changes_if_new_content_uses_it() {
+        const MARKER: &str = "<milestone unit=\"part\" n=\"9\" />";
+        let mut data = import("intro\n\n<milestone unit=\"part\" n=\"1\"/>\none\n");
+        *data.parts_mut()[1].content_mut() = MARKER.to_string();
+        let mut unit = Some(String::new());
+        let text = data.export(&mut unit).unwrap();
+        assert_eq!(unit.as_deref(), Some("part-2"));
+        assert_eq!(
+            text,
+            format!("intro\n\n<milestone unit=\"part-2\" n=\"1\" />\n{MARKER}\n")
+        );
     }
 
     #[test]
@@ -673,6 +782,15 @@ mod tests {
                 [("1", html), ("2", html), ("3", "text")]
             );
         }
+    }
+
+    #[test]
+    fn undivided_text_with_markers_stays_undivided() {
+        let mut data = import("text");
+        *data.parts_mut()[0].content_mut() = "<milestone unit=\"part\" n=\"1\" />".to_string();
+        let mut unit = Some(String::new());
+        data.export(&mut unit);
+        assert_eq!(unit, None);
     }
 
     #[test]
