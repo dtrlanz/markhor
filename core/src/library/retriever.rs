@@ -418,7 +418,7 @@ mod tests {
             .iter()
             .map(|(doc, idx, _sim)| {
                 let text = doc.loaded_text(&idx.chunker_id).unwrap();
-                let part = text.part(&idx.text_part_id).unwrap();
+                let part = text.part(idx.text_part_id.as_deref()).unwrap();
                 part.chunk(idx.chunk_idx).unwrap().content().to_string()
             })
             .collect::<Vec<_>>();

@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use markhor_core::{
-    library::{AccessLibraryError, Document, Folder, NewSource, OnTextConflict},
+    library::{
+        AccessLibraryError, Document, Folder, NewSource, OnTextConflict, PartBuf, SetPartsError,
+    },
     ocr::{OcrError, OcrInput, OcrModel, OcrOptions, OcrPage, media_type_from_url},
     permissions::Permission,
 };
@@ -23,6 +25,9 @@ pub enum ImportError {
 
     #[error("A document named {0} already exists")]
     NameClash(PathBuf),
+
+    #[error("Failed to divide the text into pages: {0}")]
+    Parts(#[from] SetPartsError),
 
     #[error("No document name can be derived from the input")]
     UnnamedInput,
@@ -195,7 +200,7 @@ async fn store_text(
             attachments.push(rel);
         }
         match mode {
-            PageMode::PartPerPage => parts.push((page.index.to_string(), markdown)),
+            PageMode::PartPerPage => parts.push(PartBuf::new(page.index.to_string(), markdown)),
             // The blank lines keep a page break from joining the blocks on either side of it.
             PageMode::Milestones => blocks.push(format!(
                 "<milestone unit=\"page\" n=\"{}\" />\n\n{}",
@@ -210,13 +215,11 @@ async fn store_text(
             }
         }
     }
-    if !blocks.is_empty() {
-        parts.push(("".into(), blocks.join("\n\n")));
-    }
 
     let mut text = doc.text_mut().await?;
-    for (id, content) in parts {
-        text.push_part(id, content);
+    match mode {
+        PageMode::PartPerPage => text.set_parts(parts)?,
+        PageMode::Milestones | PageMode::Merged => text.set_text(blocks.join("\n\n")),
     }
     doc.save(OnTextConflict::Fail).await?;
     Ok(())

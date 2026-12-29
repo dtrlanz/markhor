@@ -37,7 +37,7 @@ pub mod text;
 pub use links::{Backlink, Backlinks};
 pub use relink::{LinkChanges, LinkUpdate, ManualLink, ManualLinkReason};
 pub use sidecar::TextLocation;
-pub use text::{Part, Text, TextMut};
+pub use text::{Part, PartBuf, SetPartsError, Text, TextMut};
 
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -1418,7 +1418,6 @@ pub(crate) struct ExtensionCache {
 mod tests {
     use super::*;
     use crate::extension::TryIntoComp;
-    use crate::library::document::text::PartData;
     use crate::library::fs_test_utils::{TempTree, fs_tree};
     use crate::library::{CACHE_DIR, COLLECTION_CONFIG_DIR};
     use crate::markdown::{ToMarkdown, WITH_MILESTONES};
@@ -1629,7 +1628,7 @@ mod tests {
         let id = crate::extension::Id::<dyn Chunker>::from(&chunker);
         doc.chunked_text(&chunker).await.unwrap();
 
-        doc.text_mut().await.unwrap().push_part("extra", " more");
+        add_part(&mut doc, "extra", " more").await;
 
         assert!(matches!(
             doc.loaded_text(&id),
@@ -1906,8 +1905,8 @@ mod tests {
 
         // Set text parts
         let text: TextData = vec![
-            PartData::new("part1", "Hello"),
-            PartData::new("part2", "world"),
+            PartBuf::new("part1", "Hello"),
+            PartBuf::new("part2", "world"),
         ]
         .into_iter()
         .collect();
@@ -2542,6 +2541,13 @@ mod tests {
         try_open_doc(dir, name).await.unwrap()
     }
 
+    async fn add_part(doc: &mut Document, id: &str, content: &str) {
+        let mut text = doc.text_mut().await.unwrap();
+        let mut parts = text.to_parts();
+        parts.push(PartBuf::new(id, content));
+        text.set_parts(parts).unwrap();
+    }
+
     async fn read_text(doc: &Document) -> Option<String> {
         doc.text().await.unwrap().export(&mut None)
     }
@@ -2849,7 +2855,7 @@ two
         let reopened = open_doc(&dir, "doc.pdf").await;
         let text = reopened.text().await.unwrap();
         let parts: Vec<_> = text.parts().map(|p| (p.id(), p.content())).collect();
-        assert_eq!(parts, [("1", "one"), ("2", "two")]);
+        assert_eq!(parts, [(Some("1"), "one"), (Some("2"), "two")]);
         assert_eq!(fs::read(dir.join("doc.pdf")).await.unwrap(), PDF);
     }
 
@@ -3132,7 +3138,7 @@ hello",
         );
 
         doc.create_sidecar(TextLocation::Sidecar).await.unwrap();
-        doc.text_mut().await.unwrap().push_part("", "text");
+        doc.text_mut().await.unwrap().set_text("text");
         doc.save(OnTextConflict::Fail).await.unwrap();
 
         let reopened = open_doc(&dir, "foo.pdf").await;
@@ -3167,7 +3173,7 @@ hello",
         .await
         .unwrap();
         let mut doc = open_doc(&dir, "foo.txt").await;
-        doc.text_mut().await.unwrap().push_part("extra", "new");
+        add_part(&mut doc, "extra", "new").await;
 
         dir.add(fs_tree! {
             "foo.md" => "my note",
@@ -3464,7 +3470,7 @@ text"
         .await
         .unwrap();
         let mut doc = open_doc(&dir, "doc.md").await;
-        doc.text_mut().await.unwrap().push_part("2", "two");
+        add_part(&mut doc, "2", "two").await;
         doc.save(OnTextConflict::Fail).await.unwrap();
 
         let reopened = open_doc(&dir, "doc.md").await;
@@ -3664,7 +3670,7 @@ text"
         .await
         .unwrap();
         let mut doc = open_doc(&dir, "note.md").await;
-        doc.text_mut().await.unwrap().push_part("2", "two");
+        add_part(&mut doc, "2", "two").await;
         doc.save(OnTextConflict::Fail).await.unwrap();
 
         let reopened = open_doc(&dir, "note.md").await;
@@ -3681,7 +3687,7 @@ text"
         .await
         .unwrap();
         let mut doc = open_doc(&dir, "note.md").await;
-        doc.text_mut().await.unwrap().push_part("", "text");
+        doc.text_mut().await.unwrap().set_text("text");
         doc.save(OnTextConflict::Fail).await.unwrap();
         assert_eq!(read_file(&dir, "note.md").await, "text");
     }
@@ -3755,7 +3761,7 @@ text"
         .await
         .unwrap();
         let mut doc = open_doc(&dir, "note.md").await;
-        doc.text_mut().await.unwrap().push_part("2", "two");
+        add_part(&mut doc, "2", "two").await;
         doc.save(OnTextConflict::Fail).await.unwrap();
 
         let reopened = open_doc(&dir, "note.md").await;
@@ -3772,7 +3778,7 @@ text"
 
     async fn replace_text(doc: &mut Document, new_text: &str) {
         let mut text = TextData::new();
-        text.push_part("", new_text);
+        text.set_text(new_text.to_string());
         doc.text().await.unwrap();
         doc.text.get_mut().unwrap().current = text;
     }
@@ -3990,7 +3996,7 @@ text"
         replace_text(&mut ours, "ours").await;
 
         let mut theirs = open_doc(&dir, "note.md").await;
-        theirs.text_mut().await.unwrap().push_part("2", "two");
+        add_part(&mut theirs, "2", "two").await;
         theirs.save(OnTextConflict::Fail).await.unwrap();
 
         ours.save(OnTextConflict::Overwrite).await.unwrap();

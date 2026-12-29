@@ -40,10 +40,10 @@ impl ChunkCache {
         self.hash == Some(text.hash())
     }
 
-    pub(crate) fn part(&self, part_id: &str) -> &[ChunkData] {
+    pub(crate) fn part<'i>(&self, part_id: impl Into<Option<&'i str>>) -> &[ChunkData] {
         let range = self
             .parts
-            .get(part_id)
+            .get(part_id.into().unwrap_or_default())
             .expect("ChunkCache should have been validated before accessing chunks");
         &self.chunks[range.clone()]
     }
@@ -73,7 +73,7 @@ impl ChunkCache {
         for part in text.parts() {
             let ranges = chunker.chunk(&part.content())?;
             debug!(
-                "Generated {} chunks for text part '{}'",
+                "Generated {} chunks for text part {:?}",
                 ranges.len(),
                 part.id()
             );
@@ -103,7 +103,10 @@ impl ChunkCache {
                     embeddings: embeddings.get(&hash).cloned().unwrap_or_default(),
                 });
             }
-            parts.insert(part.id().to_string(), start..chunks.len());
+            parts.insert(
+                part.id().unwrap_or_default().to_string(),
+                start..chunks.len(),
+            );
         }
 
         self.chunks = chunks;
@@ -151,7 +154,7 @@ mod tests {
         chunking::test_chunker::FixedSizeChunkerExtension,
         embedding::test_utils::test_embedder_id,
         extension::TryIntoComp,
-        library::document::text::{PartData, TextData},
+        library::document::text::{PartBuf, TextData},
     };
 
     fn chunker() -> Comp<dyn Chunker> {
@@ -167,7 +170,7 @@ mod tests {
     fn text_data(parts: &[(&str, &str)]) -> TextData {
         parts
             .iter()
-            .map(|(id, content)| PartData::new(*id, *content))
+            .map(|(id, content)| PartBuf::new(*id, *content))
             .collect()
     }
 
@@ -191,7 +194,7 @@ mod tests {
     fn contents(text: &Text, cache: &ChunkCache, part_id: &str) -> Vec<String> {
         let source = text
             .parts()
-            .find(|p| p.id() == part_id)
+            .find(|p| p.id() == Some(part_id))
             .unwrap()
             .content()
             .to_string();

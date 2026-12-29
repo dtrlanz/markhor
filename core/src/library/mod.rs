@@ -28,6 +28,8 @@ pub use document::{
     NewSource,
     OnTextConflict,
     Part,
+    PartBuf,
+    SetPartsError,
     Text,
     TextLocation,
 };
