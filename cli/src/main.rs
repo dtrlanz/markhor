@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use commands::{chat::ChatArgs, import::ImportArgs, init::InitArgs};
+use commands::{chat::ChatArgs, import::ImportArgs, init::InitArgs, mv::MoveArgs};
 
 /// Markhor: chat with AI models and import documents into collections.
 #[derive(Parser)]
@@ -24,6 +24,8 @@ enum Command {
     Import(ImportArgs),
     /// Create a collection in the current folder.
     Init(InitArgs),
+    /// Move or rename a document, along with its metadata and attachments.
+    Move(MoveArgs),
 }
 
 #[tokio::main]
@@ -40,5 +42,6 @@ async fn main() -> Result<()> {
         Command::Chat(args) => commands::chat::run(args).await,
         Command::Import(args) => commands::import::run(args).await,
         Command::Init(args) => commands::init::run(args).await,
+        Command::Move(args) => commands::mv::run(args).await,
     }
 }

@@ -29,6 +29,7 @@ cargo run -p markhor_cli -- chat --folder notes
 cargo run -p markhor_cli -- import scan.pdf
 cargo run -p markhor_cli -- import https://example.com/report.pdf --folder notes
 cargo run -p markhor_cli -- import scan.pdf --pages 0,1 --no-images
+cargo run -p markhor_cli -- move scan.pdf reports/2024.pdf
 ```
 
 ### `init`
@@ -85,6 +86,22 @@ or in `scan.pdf.md` if that name is taken. Images are stored in `scan_files`, or
 
 An existing document with the same name is an error, and so is having no name left for
 the metadata or the images. In any of these cases nothing is changed.
+
+### `move`
+
+Moves or renames a document within its collection. The second path is the new path of
+the document, or an existing folder to move it into.
+
+- The metadata, attachments and cache of the document are moved along with it. The
+  attachments directory keeps its name, so links to the images stay valid.
+- Nothing is ever overwritten. If a name is taken, nothing is moved.
+- The file extension cannot be changed.
+- Links are not updated. Documents that still link to the old location are listed, and
+  so are relative links in the moved document that no longer work. This covers Markdown
+  and wiki links, but not HTML.
+
+A folder that is not in a collection counts as a collection of its own, so documents can
+only be moved to folders inside it. Use `init` in a parent folder to change that.
 
 ## Logging
 
