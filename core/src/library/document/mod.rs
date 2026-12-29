@@ -591,6 +591,8 @@ impl Document {
         // so that a failure cannot overwrite the stored text.
         let text = self.export_text().await?.unwrap_or_default();
         let text_hash = HashValue::from(&text);
+        self.create_sidecar_if_needed(&text, on_text_conflict)
+            .await?;
         let saved = self.saved();
         let changes = Changes {
             text: saved.text != text_hash,
@@ -604,6 +606,42 @@ impl Document {
         }
         self.cache.save().await?;
         Ok(())
+    }
+
+    /// Creates a sidecar if there is something to save that has no other place. `text` is what will
+    /// be saved.
+    async fn create_sidecar_if_needed(
+        &mut self,
+        text: &str,
+        on_text_conflict: OnTextConflict,
+    ) -> Result<(), AccessLibraryError> {
+        if self.storage != Storage::None || self.metadata.required_permissions.is_some() {
+            // Permissions are checked when saving
+            return Ok(());
+        }
+        let is_text = is_text(&self.mime());
+        let saved = self.saved();
+        let text_changed = saved.text != HashValue::from(text);
+        let metadata_changed = saved.metadata != self.metadata;
+        let has_metadata = metadata_changed && self.metadata != DocumentMetadata::default();
+        if !has_metadata && (is_text || !text_changed) {
+            return Ok(());
+        }
+        let location = if is_text {
+            if text_changed {
+                // Do not leave a sidecar behind if there is a conflict
+                let changes = Changes {
+                    text: text_changed,
+                    metadata: metadata_changed,
+                    on_text_conflict,
+                };
+                self.update_source(text, changes).await?;
+            }
+            TextLocation::Source
+        } else {
+            TextLocation::Sidecar
+        };
+        self.create_sidecar(location).await
     }
 
     /// Returns the new value of [`SavedState::text_on_disk`].
@@ -655,23 +693,11 @@ impl Document {
                         self.absolute_path.clone(),
                     ));
                 }
-                if changes.text {
-                    if is_text(&self.mime()) {
-                        let source = self.update_source(text, changes).await?;
-                        source.write().await?;
-                        text_on_disk = HashValue::from(text);
-                    } else {
-                        warn!(
-                            "Text will not be saved for document {:?} because the source is not a text file and there is no sidecar.",
-                            self.absolute_path
-                        );
-                    }
-                }
-                if self.metadata != DocumentMetadata::default() {
-                    warn!(
-                        "Metadata will not be saved for document {:?} because there is no place to store it.",
-                        self.absolute_path
-                    );
+                // For anything else, `create_sidecar_if_needed` has created a sidecar
+                if changes.text && is_text(&self.mime()) {
+                    let source = self.update_source(text, changes).await?;
+                    source.write().await?;
+                    text_on_disk = HashValue::from(text);
                 }
             }
         }
@@ -708,7 +734,10 @@ impl Document {
             // The file is gone, so write everything
             return Ok(FileUpdate {
                 path,
-                content: self.metadata_block(&self.storage)? + text.unwrap_or_default(),
+                content: join_block(
+                    self.metadata_block(&self.storage)?,
+                    text.unwrap_or_default(),
+                ),
                 needed: true,
             });
         };
@@ -752,7 +781,7 @@ impl Document {
             }
             Err(_) => Vec::new(),
         };
-        let mut content = if fields.is_empty() {
+        let new_block = if fields.is_empty() {
             block.to_string()
         } else {
             front_matter::update(block, &fields).ok_or_else(|| {
@@ -763,11 +792,11 @@ impl Document {
             })?
         };
 
-        let text = new_text.unwrap_or(current_text);
-        if !content.is_empty() && !content.ends_with('\n') && !text.is_empty() {
-            content.push('\n');
-        }
-        content.push_str(text);
+        let content = match new_text {
+            Some(text) => join_block(new_block, text),
+            None if new_block == block => current.clone(),
+            None => join_block(new_block, current_text),
+        };
 
         if new_text.is_some() && changes.on_text_conflict == OnTextConflict::Fail {
             // Compare with the text as it would be read back
@@ -1191,6 +1220,18 @@ async fn rename_all(moves: &[(PathBuf, PathBuf)]) -> Result<(), std::io::Error> 
         }
     }
     Ok(())
+}
+
+/// Joins a metadata block, which can be empty, with the text after it.
+fn join_block(mut block: String, text: &str) -> String {
+    if !block.is_empty() && !block.ends_with('\n') && !text.is_empty() {
+        block.push('\n');
+    }
+    if block.trim().is_empty() && !front_matter::split(text).0.trim().is_empty() {
+        // The start of the text would be taken for metadata
+        block = "---\n{}\n---\n".to_string();
+    }
+    block + text
 }
 
 /// Writes a file that must not exist yet. Leaves nothing behind on failure.
@@ -4658,5 +4699,92 @@ text"
                 "folder/note.md".to_string()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn text_that_looks_like_front_matter_stays_text() {
+        for text in [
+            "---\nPage one\n---\nPage two",
+            "---\nrequired_permissions: [x]\n---\ntext",
+            "---\nsidecar_for: pdf\n---\ntext",
+        ] {
+            let dir = TempTree::new(fs_tree! {
+                "note.md" => "",
+            })
+            .await
+            .unwrap();
+            let collection = Collection::open(dir.join("")).await.unwrap();
+            let mut doc = collection.document("note.md").await.unwrap();
+            doc.text_mut().await.unwrap().set_text(text);
+            doc.save(OnTextConflict::Fail).await.unwrap();
+
+            let mut doc = collection.document("note.md").await.unwrap();
+            assert_eq!(read_text(&doc).await.as_deref(), Some(text));
+            // It can still be changed
+            doc.text_mut().await.unwrap().set_text("new");
+            doc.save(OnTextConflict::Fail).await.unwrap();
+            let doc = collection.document("note.md").await.unwrap();
+            assert_eq!(read_text(&doc).await.as_deref(), Some("new"));
+        }
+    }
+
+    #[tokio::test]
+    async fn parts_of_new_text_file_are_kept() {
+        let dir = TempTree::new(fs_tree! {
+            "data.csv" => "",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("")).await.unwrap();
+        let mut doc = collection.document("data.csv").await.unwrap();
+        let parts = [PartBuf::new("s1", "a,b"), PartBuf::new("s2", "c,d")];
+        doc.text_mut().await.unwrap().set_parts(parts).unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
+
+        let doc = collection.document("data.csv").await.unwrap();
+        let text = doc.text().await.unwrap();
+        let parts: Vec<_> = text.parts().map(|p| (p.id(), p.content())).collect();
+        assert_eq!(parts, [(Some("s1"), "a,b"), (Some("s2"), "c,d")]);
+    }
+
+    #[tokio::test]
+    async fn undivided_text_file_is_saved_without_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "data.csv" => "a,b",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("")).await.unwrap();
+        let mut doc = collection.document("data.csv").await.unwrap();
+        doc.text_mut().await.unwrap().set_text("c,d");
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("data.csv")).await.unwrap(),
+            "c,d"
+        );
+        assert!(!dir.join("data.md").exists());
+    }
+
+    #[tokio::test]
+    async fn text_conflict_creates_no_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "data.csv" => "a,b",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("")).await.unwrap();
+        let mut doc = collection.document("data.csv").await.unwrap();
+        add_part(&mut doc, "s2", "c,d").await;
+        fs::write(dir.join("data.csv"), "theirs").await.unwrap();
+        let result = doc.save(OnTextConflict::Fail).await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::TextConflict(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("data.csv")).await.unwrap(),
+            "theirs"
+        );
+        assert!(!dir.join("data.md").exists());
     }
 }
