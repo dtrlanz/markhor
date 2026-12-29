@@ -16,23 +16,33 @@ use thiserror::Error;
 pub use collection::Collection;
 pub(crate) use document::chunks::ChunkIdx;
 pub use document::{
+    Backlink,
+    Backlinks,
     ChunkDocumentError,
     Document,
+    DocumentCopy,
     DocumentMetadata,
-    // TextLocation,
-    MetadataLocation,
+    LinkChanges,
+    LinkUpdate,
+    ManualLink,
+    ManualLinkReason,
     NewSource,
+    OnTextConflict,
     Part,
+    PartBuf,
+    SetPartsError,
     Text,
+    TextLocation,
 };
 pub use folder::{Folder, ReadEntry};
 pub use retriever::Retriever;
 pub use scope::{PrelimFilter, Scope};
 pub use tag::Tag;
 
-const METADATA_EXTENSION: &str = "mark";
-const ATTACHMENTS_DIR: &str = "attachments";
+const SIDECAR_EXTENSION: &str = "md";
 const COLLECTION_CONFIG_DIR: &str = ".markhor";
+/// Inside the config directory. Everything in it can be rebuilt.
+const CACHE_DIR: &str = "cache";
 const COLLECTION_METADATA_FILENAME: &str = "collection.yaml";
 
 #[derive(Debug, Error)]
@@ -61,14 +71,50 @@ pub enum AccessLibraryError {
     #[error("Metadata serialization/deserialization error")]
     MetadataFormat(#[from] serde_yaml_ng::Error),
 
-    #[error("Invalid metadata location: {0:?} ({1})")]
-    MetadataLocation(MetadataLocation, String),
+    #[error("{path} is not a document but holds the metadata of {source_path}")]
+    IsSidecar { path: PathBuf, source_path: PathBuf },
+
+    #[error("Cannot read metadata in {path}: {reason}")]
+    InvalidMetadata { path: PathBuf, reason: String },
+
+    #[error("Both file names that could hold the metadata of {0} are taken")]
+    SidecarNamesTaken(PathBuf),
+
+    #[error("Both directory names that could hold the attachments of {0} are taken")]
+    AttachmentNamesTaken(PathBuf),
+
+    #[error("Attachment name {0:?} is not a plain file name")]
+    InvalidAttachmentName(String),
+
+    #[error("Attachments in {path} are also used by {other}")]
+    AttachmentsShared { path: PathBuf, other: PathBuf },
+
+    #[error("{0} does not end in a valid document name")]
+    InvalidDocumentName(PathBuf),
+
+    #[error("Cannot move {from} to {to} because the file extension would change")]
+    ExtensionChanged { from: PathBuf, to: PathBuf },
+
+    #[error("{0} has unsaved changes")]
+    UnsavedChanges(PathBuf),
+
+    #[error("Cannot create a separate metadata file for {0}: {1}")]
+    SidecarNotSupported(PathBuf, &'static str),
+
+    #[error("The permissions of {0} differ from the collection default, but there is no metadata to store them in")]
+    PermissionsNotStorable(PathBuf),
 
     #[error("Unknown permission {name:?} in metadata of {path}")]
     UnknownPermission { name: String, path: PathBuf },
 
-    #[error("Invalid ID: {0}")]
-    InvalidId(String),
+    #[error("Metadata changed on disk since the document was opened: {0}")]
+    ChangedOnDisk(PathBuf),
+
+    #[error("Text in {0} was changed by someone else since the document was loaded")]
+    TextConflict(PathBuf),
+
+    #[error("`{field}` in {path} was changed by someone else since the document was loaded")]
+    MetadataConflict { path: PathBuf, field: String },
 
     #[error("File already exists: {0}")]
     FileAlreadyExists(PathBuf),

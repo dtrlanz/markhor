@@ -6,15 +6,15 @@ use std::{
 };
 
 use thiserror::Error;
-use tracing::{debug, instrument, trace};
-use uuid::Uuid;
+use tracing::{debug, error, instrument, trace};
 
 use crate::{
     chunking::Chunker,
     embedding::{Embedding, EmbeddingError, EmbeddingModel},
     extension::{Comp, Id},
     library::{
-        AccessLibraryError, ChunkDocumentError, ChunkIdx, Collection, Document, HashValue, Scope,
+        AccessLibraryError, ChunkDocumentError, ChunkIdx, Collection, Document, HashValue,
+        OnTextConflict, Scope,
     },
     vector_store::{DocVersionId, VectorView},
 };
@@ -22,7 +22,7 @@ use crate::{
 pub struct Retriever {
     collection: Collection,
     scope: Scope,
-    docs: HashMap<Uuid, IncludedDoc>,
+    docs: HashMap<PathBuf, IncludedDoc>,
     chunker: Comp<dyn Chunker>,
     embedder: Comp<dyn EmbeddingModel>,
     embeddings: VectorView,
@@ -45,25 +45,27 @@ impl Retriever {
         let mut loaded_docs = Vec::new();
         let mut doc_map = HashMap::new();
         let mut doc_stream = scope.docs(&collection).await?;
-        while let Some(doc) = doc_stream.next_doc().await.unwrap() {
-            trace!(
-                "Found doc {} with hash {:?}",
-                doc.path().display(),
-                doc.doc_hash().await
-            );
-            doc_map.insert(
-                *doc.id(),
-                IncludedDoc::OnDisk(doc.doc_hash().await?, doc.path().to_path_buf()),
-            );
-            loaded_docs.push(doc);
+        while let Some(doc) = doc_stream.next_doc().await? {
+            let hash = match doc.doc_hash().await {
+                Ok(hash) => hash,
+                // Hashing loads the text. As when listing a folder, one unreadable file must not
+                // stop the others from being included.
+                Err(e) => {
+                    error!("Skipping {}: {e}", doc.path().display());
+                    continue;
+                }
+            };
+            trace!("Found doc {} with hash {:?}", doc.path().display(), hash);
+            doc_map.insert(doc.path().to_path_buf(), IncludedDoc::OnDisk(hash));
+            loaded_docs.push((doc, hash));
         }
 
-        let mut doc_ids = Vec::new();
-        for doc in &loaded_docs {
-            doc_ids.push((*doc.id(), doc.doc_hash().await?));
-        }
+        let doc_versions: Vec<_> = loaded_docs
+            .iter()
+            .map(|(doc, hash)| (doc.path().to_path_buf(), *hash))
+            .collect();
 
-        let view = match vector_store.select(doc_ids).await {
+        let view = match vector_store.select(doc_versions.iter().cloned()).await {
             Ok(view) => {
                 debug!("All documents found in vector store");
                 view
@@ -71,12 +73,10 @@ impl Retriever {
             Err(missing_vec) => {
                 // Retrieve/generate vectors concurrently
                 let missing_set = missing_vec.into_iter().collect::<HashSet<_>>();
-                let mut doc_ids = Vec::new();
                 let (tx, rx) = tokio::sync::mpsc::channel(100);
                 let mut tasks = Vec::new();
-                for doc in loaded_docs {
-                    doc_ids.push((*doc.id(), doc.doc_hash().await?));
-                    if missing_set.contains(&(*doc.id(), doc.doc_hash().await?)) {
+                for (doc, hash) in loaded_docs {
+                    if missing_set.contains(&(doc.path().to_path_buf(), hash)) {
                         debug!(
                             "Doc {} is missing from vector store, generating vectors",
                             doc.path().display()
@@ -99,7 +99,7 @@ impl Retriever {
                 debug!("All missing document vectors generated and inserted into vector store");
 
                 // TODO: consider adjusting type or signature to reduce monomorphization
-                vector_store.select(doc_ids).await.unwrap()
+                vector_store.select(doc_versions).await.unwrap()
             }
         };
 
@@ -160,7 +160,7 @@ impl Retriever {
         };
         sender.send((id, vectors)).await.unwrap();
         // Save document with new embeddings so they can be loaded from disk later
-        doc.save().await?;
+        doc.save(OnTextConflict::Fail).await?;
         Ok(())
     }
 
@@ -173,12 +173,13 @@ impl Retriever {
         // TODO: load docs concurrently
         let mut output = Vec::new();
         for r in results {
-            let doc = match self.docs.get(&r.doc_id).unwrap() {
+            let doc = match self.docs.get(&r.doc_path).unwrap() {
                 IncludedDoc::InMemory(doc) => {
                     assert_eq!(doc.doc_hash().await?, r.doc_hash);
                     doc.clone()
                 }
-                IncludedDoc::OnDisk(hash, path) => {
+                IncludedDoc::OnDisk(hash) => {
+                    let path = &r.doc_path;
                     assert_eq!(hash, &r.doc_hash);
                     trace!("Loading doc {} from disk for top-k result", path.display());
                     let mut doc = self.collection.document(path).await?;
@@ -207,7 +208,7 @@ pub enum RetrieveTopKError {
 
 enum IncludedDoc {
     InMemory(Arc<Document>),
-    OnDisk(HashValue, PathBuf),
+    OnDisk(HashValue),
 }
 
 #[derive(Debug, Error)]
@@ -280,6 +281,65 @@ mod tests {
         assert!((results[1].similarity - 1.0).abs() < 0.2);
         assert!((results[2].similarity - 1.0).abs() < 0.6); // Not very similar
         assert!((results[3].similarity - 1.0).abs() < 0.6);
+    }
+
+    #[tokio::test]
+    async fn unreadable_document_does_not_stop_indexing() {
+        let dir = TempTree::new(fs_tree! {
+            "good.txt" => "The cat sat.",
+            "broken.txt" => b"\xff\xfe",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let scope = Scope::from(collection.root());
+        let chunker = TryIntoComp(FixedSizeChunkerExtension::new(28))
+            .try_into()
+            .unwrap();
+        let embedder: Comp<dyn EmbeddingModel> =
+            TryIntoComp(MockEmbedderExtension::new(vec!["the", "cat"]))
+                .try_into()
+                .unwrap();
+        let query = embedder.embed(&["The cat sat."]).await.unwrap().remove(0);
+
+        let retriever = Retriever::new(collection, scope, chunker, embedder)
+            .await
+            .unwrap();
+
+        let results = retriever.top_k(query, 10).await.unwrap();
+        let paths: Vec<_> = results.iter().map(|(doc, ..)| doc.path()).collect();
+        assert_eq!(paths, [std::path::Path::new("good.txt")]);
+    }
+
+    #[tokio::test]
+    async fn copied_document_is_found_separately() {
+        const NOTE: &str =
+            "---\nid: 123e4567-e89b-12d3-a456-426614174000\nmime: text/markdown\n---\nThe cat sat.";
+        let dir = TempTree::new(fs_tree! {
+            "copy.md" => NOTE,
+            "note.md" => NOTE,
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(&dir).await.unwrap();
+        let scope = Scope::from(collection.root());
+        let chunker = TryIntoComp(FixedSizeChunkerExtension::new(28))
+            .try_into()
+            .unwrap();
+        let embedder: Comp<dyn EmbeddingModel> =
+            TryIntoComp(MockEmbedderExtension::new(vec!["the", "cat"]))
+                .try_into()
+                .unwrap();
+        let query = embedder.embed(&["The cat sat."]).await.unwrap().remove(0);
+
+        let retriever = Retriever::new(collection, scope, chunker, embedder)
+            .await
+            .unwrap();
+
+        let results = retriever.top_k(query, 10).await.unwrap();
+        let mut names: Vec<_> = results.iter().map(|(doc, ..)| doc.name()).collect();
+        names.sort();
+        assert_eq!(names, ["copy", "note"]);
     }
 
     #[tokio::test]
@@ -358,7 +418,7 @@ mod tests {
             .iter()
             .map(|(doc, idx, _sim)| {
                 let text = doc.loaded_text(&idx.chunker_id).unwrap();
-                let part = text.part(&idx.text_part_id).unwrap();
+                let part = text.part(idx.text_part_id.as_deref()).unwrap();
                 part.chunk(idx.chunk_idx).unwrap().content().to_string()
             })
             .collect::<Vec<_>>();

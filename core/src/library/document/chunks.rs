@@ -5,19 +5,19 @@ use crate::{chunking::Chunker, extension::Id};
 pub struct ChunkIdx {
     // TODO: make this more efficient by using numeric IDs for chunkers and text parts instead of strings
     pub(crate) chunker_id: Id<dyn Chunker>,
-    pub(crate) text_part_id: String,
+    pub(crate) text_part_id: Option<String>,
     pub(crate) chunk_idx: usize,
 }
 
 impl ChunkIdx {
     pub(crate) fn new(
         chunker_id: Id<dyn Chunker>,
-        text_part_id: impl Into<String>,
+        text_part_id: Option<&str>,
         chunk_idx: usize,
     ) -> Self {
         Self {
             chunker_id,
-            text_part_id: text_part_id.into(),
+            text_part_id: text_part_id.map(str::to_string),
             chunk_idx,
         }
     }

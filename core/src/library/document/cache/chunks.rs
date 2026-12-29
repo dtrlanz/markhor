@@ -40,10 +40,10 @@ impl ChunkCache {
         self.hash == Some(text.hash())
     }
 
-    pub(crate) fn part(&self, part_id: &str) -> &[ChunkData] {
+    pub(crate) fn part<'i>(&self, part_id: impl Into<Option<&'i str>>) -> &[ChunkData] {
         let range = self
             .parts
-            .get(part_id)
+            .get(part_id.into().unwrap_or_default())
             .expect("ChunkCache should have been validated before accessing chunks");
         &self.chunks[range.clone()]
     }
@@ -73,39 +73,40 @@ impl ChunkCache {
         for part in text.parts() {
             let ranges = chunker.chunk(&part.content())?;
             debug!(
-                "Generated {} chunks for text part '{}'",
+                "Generated {} chunks for text part {:?}",
                 ranges.len(),
                 part.id()
             );
             new_ranges.push(ranges);
         }
 
-        // Rebuild the flat chunk list, moving over cached chunks whose range
-        // and hash are unchanged so their embeddings are kept. Chunks of
-        // deleted parts are not carried over.
-        let mut old_chunks: Vec<Option<ChunkData>> = std::mem::take(&mut self.chunks)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let old_parts = std::mem::take(&mut self.parts);
+        // Rebuild the flat chunk list. An embedding depends only on the text of its chunk, so keep
+        // those of any text that is still there, even if it has moved.
+        let mut embeddings: HashMap<HashValue, HashMap<String, Embedding>> = HashMap::new();
+        for chunk in std::mem::take(&mut self.chunks) {
+            embeddings
+                .entry(chunk.hash)
+                .or_default()
+                .extend(chunk.embeddings);
+        }
 
         let mut chunks = Vec::new();
         let mut parts = HashMap::with_capacity(text.parts().len());
         for (part, ranges) in text.parts().zip(new_ranges) {
             let content = part.content();
-            let old_range = old_parts.get(part.id()).cloned().unwrap_or(0..0);
-            let old_part_chunks = &mut old_chunks[old_range];
-
             let start = chunks.len();
-            for (idx, range) in ranges.into_iter().enumerate() {
+            for range in ranges {
                 let hash = HashValue::from(&content[range.clone()]);
-                let reused = old_part_chunks
-                    .get_mut(idx)
-                    .and_then(Option::take)
-                    .filter(|c| c.range == range && c.hash == hash);
-                chunks.push(reused.unwrap_or_else(|| ChunkData::new(range, hash)));
+                chunks.push(ChunkData {
+                    range,
+                    hash,
+                    embeddings: embeddings.get(&hash).cloned().unwrap_or_default(),
+                });
             }
-            parts.insert(part.id().to_string(), start..chunks.len());
+            parts.insert(
+                part.id().unwrap_or_default().to_string(),
+                start..chunks.len(),
+            );
         }
 
         self.chunks = chunks;
@@ -124,14 +125,6 @@ pub struct ChunkData {
 }
 
 impl ChunkData {
-    fn new(range: Range<usize>, hash: HashValue) -> Self {
-        Self {
-            range,
-            hash,
-            embeddings: HashMap::new(),
-        }
-    }
-
     pub(crate) fn range(&self) -> &Range<usize> {
         &self.range
     }
@@ -161,7 +154,7 @@ mod tests {
         chunking::test_chunker::FixedSizeChunkerExtension,
         embedding::test_utils::test_embedder_id,
         extension::TryIntoComp,
-        library::document::text::{PartData, TextData},
+        library::document::text::{PartBuf, TextData},
     };
 
     fn chunker() -> Comp<dyn Chunker> {
@@ -177,7 +170,7 @@ mod tests {
     fn text_data(parts: &[(&str, &str)]) -> TextData {
         parts
             .iter()
-            .map(|(id, content)| PartData::new(*id, *content))
+            .map(|(id, content)| PartBuf::new(*id, *content))
             .collect()
     }
 
@@ -201,7 +194,7 @@ mod tests {
     fn contents(text: &Text, cache: &ChunkCache, part_id: &str) -> Vec<String> {
         let source = text
             .parts()
-            .find(|p| p.id() == part_id)
+            .find(|p| p.id() == Some(part_id))
             .unwrap()
             .content()
             .to_string();
@@ -241,6 +234,39 @@ mod tests {
         );
         assert!(is_tagged(&cache, "a", 0));
         assert!(!is_tagged(&cache, "a", 1));
+    }
+
+    #[test]
+    fn moved_chunks_keep_embeddings() {
+        let original = text_data(&[("a", "aaaaabbbbb"), ("b", "ccccc")]);
+        let mut cache = cache_for(&original.view());
+        tag(&mut cache, "a", 0);
+        tag(&mut cache, "a", 1);
+        tag(&mut cache, "b", 0);
+
+        // Text is inserted before "aaaaa", and "ccccc" moves to another part
+        let edited = text_data(&[("a", "dddddaaaaabbbbbccccc")]);
+        cache.make_valid(&edited.view(), &chunker()).unwrap();
+
+        assert_eq!(
+            contents(&edited.view(), &cache, "a"),
+            vec!["ddddd", "aaaaa", "bbbbb", "ccccc"]
+        );
+        let tagged: Vec<_> = (0..4).map(|idx| is_tagged(&cache, "a", idx)).collect();
+        assert_eq!(tagged, [false, true, true, true]);
+    }
+
+    #[test]
+    fn repeated_text_shares_embeddings() {
+        let original = text_data(&[("a", "aaaaaaaaaa")]);
+        let mut cache = cache_for(&original.view());
+        tag(&mut cache, "a", 1);
+
+        let edited = text_data(&[("a", "aaaaaaaaaaaaaaa")]);
+        cache.make_valid(&edited.view(), &chunker()).unwrap();
+
+        let tagged: Vec<_> = (0..3).map(|idx| is_tagged(&cache, "a", idx)).collect();
+        assert_eq!(tagged, [true, true, true]);
     }
 
     #[test]

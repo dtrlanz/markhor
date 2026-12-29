@@ -13,6 +13,7 @@ tokio = { version = "1.44.2", features = ["full"] }
 dotenv = "0.15.0"
 reqwest = { version = "0.12.15", features = ["json", "multipart", "stream"] }
 thiserror = "1"
+tracing = "0.1.41"
 
 [dev-dependencies]
 async-trait = "0.1.88"

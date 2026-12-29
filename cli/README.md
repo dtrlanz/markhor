@@ -29,6 +29,8 @@ cargo run -p markhor_cli -- chat --folder notes
 cargo run -p markhor_cli -- import scan.pdf
 cargo run -p markhor_cli -- import https://example.com/report.pdf --folder notes
 cargo run -p markhor_cli -- import scan.pdf --pages 0,1 --no-images
+cargo run -p markhor_cli -- move scan.pdf reports/2024.pdf --update-links
+cargo run -p markhor_cli -- copy scan.pdf reports/2024.pdf
 ```
 
 ### `init`
@@ -69,7 +71,9 @@ folder.
     `<milestone unit="page" n="{index}" />` marker, where `n` is the zero-based
     page index. The markers stay in the text, including what chunkers and
     embedding models see.
-  - `parts`: each page becomes its own part.
+  - `parts`: each page becomes its own part. If the text cannot be divided like this, for
+    example because a code block is not closed at the end of a page, `milestones` is used
+    instead.
   - `merged`: pages are joined by blank lines, with no markers. Page boundaries
     are lost.
 - `--access` sets the access level of the new document in terms of permissions
@@ -79,8 +83,56 @@ folder.
   kept, so that block may render differently from the original page.
 
 On success the path of the new document, relative to the collection, is printed.
-An existing document or sidecar with the same name is an error, and nothing is
-changed.
+The recognized text and metadata of `scan.pdf` are stored next to it in `scan.md`,
+or in `scan.pdf.md` if that name is taken. Images are stored in `scan_files`, or in
+`scan.pdf_files` if that name is taken.
+
+An existing document with the same name is an error, and so is having no name left for
+the metadata or the images. In any of these cases nothing is changed.
+
+### `move`
+
+Moves or renames a document within its collection. The second path is the new path of
+the document, or an existing folder to move it into.
+
+- The metadata, attachments and cache of the document are moved along with it. The
+  attachments directory keeps its name, so links to the images stay valid.
+- Nothing is ever overwritten. If a name is taken, nothing is moved.
+- The file extension cannot be changed.
+- Links that no longer lead to the same file are listed. This includes relative links in
+  the moved document, and wiki links like `[[note]]` if there are now several documents
+  with that name.
+
+With `--update-links`, these links are updated in all documents of the collection. Only
+their targets are changed.
+
+- Markdown and wiki links are covered, but not HTML. Links in the metadata are only
+  listed.
+- A wiki link means the file with exactly that path from the root of the collection, or
+  else the only file whose path ends that way. If there are several, the link is listed,
+  but left alone.
+- The attachments directory is renamed with the document if it was named after it. It
+  keeps its name if another document uses it too, or if something still needs the old
+  name, such as an HTML image in the document.
+- If another document cannot be changed, it is listed, and the others are still updated.
+
+A folder that is not in a collection counts as a collection of its own, so documents can
+only be moved to folders inside it. Use `init` in a parent folder to change that.
+
+### `copy`
+
+Copies a document within its collection. The second path is the path of the copy, or an
+existing folder to copy the document into.
+
+- The metadata, attachments and cache of the document are copied along with it. The copy
+  gets an attachments directory of its own, which is usually named after it.
+- Links in the copy are adjusted so that they lead to the same files, or to the new ones
+  if they are part of the copy. HTML and links in the metadata are not adjusted.
+- Nothing is ever overwritten. If a name is taken, nothing is copied.
+- The file extension cannot be changed.
+- Other documents are not changed. If wiki links like `[[note]]` in them no longer lead
+  to the same file because there are now several with that name, they are listed. With
+  `--update-links`, they are updated as in `move`.
 
 ## Logging
 

@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
+use std::{collections::HashSet, sync::OnceLock};
 
 use tracing::warn;
 
@@ -15,7 +15,7 @@ use super::cache::{self, ChunkData};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TextData {
     hash: OnceLock<HashValue>,
-    parts: Vec<PartData>,
+    parts: Vec<PartBuf>,
 }
 
 impl TextData {
@@ -42,7 +42,7 @@ impl TextData {
             .get_or_init(|| {
                 let mut hasher = Sha256::new();
                 for part in &self.parts {
-                    hasher.update(part.id.as_bytes());
+                    hasher.update(part.id().unwrap_or_default().as_bytes());
                     hasher.update(part.content.as_bytes());
                 }
                 HashValue {
@@ -56,63 +56,84 @@ impl TextData {
         self.parts.iter().map(|data| Part { data, chunks: () })
     }
 
-    pub(crate) fn part_data(&self) -> &[PartData] {
+    pub(crate) fn part_data(&self) -> &[PartBuf] {
         &self.parts
     }
 
-    pub fn parts_mut(&mut self) -> &mut [PartData] {
+    pub fn parts_mut(&mut self) -> &mut [PartBuf] {
         // Text may change, so invalidate the hash
         self.hash = OnceLock::new();
         &mut self.parts
     }
 
-    pub fn push_part(&mut self, id: impl Into<String>, content: impl Into<String>) {
-        // Ensure unique id
-        let id = id.into();
-        if self.parts.iter().any(|p| p.id == id) {
-            // TODO: Handle duplicate part id error more robustly
-            warn!("Duplicate text part id '{}', skipping", id);
-            return;
-        }
-
-        // Text changed, so invalidate the hash
+    pub(super) fn set_text(&mut self, text: String) {
         self.hash = OnceLock::new();
-        self.parts.push(PartData::new(id, content));
+        self.parts = match text.is_empty() {
+            true => Vec::new(),
+            false => vec![PartBuf::unnamed(text)],
+        };
     }
 
-    pub(crate) fn import(&mut self, source_str: Option<&str>, keyword: Option<&str>) {
+    fn set_parts(&mut self, mut parts: Vec<PartBuf>) -> Result<(), SetPartsError> {
+        let mut ids = HashSet::new();
+        for (idx, part) in parts.iter().enumerate() {
+            match part.id() {
+                None if idx > 0 => return Err(SetPartsError::UnnamedPart),
+                None => {}
+                Some("") => return Err(SetPartsError::EmptyId),
+                Some(id) if !ids.insert(id) => {
+                    return Err(SetPartsError::DuplicateId(id.to_string()));
+                }
+                Some(_) => {}
+            }
+        }
+        // Blank text before the first marker is not a part
+        if let [first, _, ..] = &parts[..]
+            && first.id.is_none()
+            && first.content.trim().is_empty()
+        {
+            parts.remove(0);
+        }
+        // A part can only end without a line break if it is still followed by the same marker
+        let follows = |a: &PartBuf, b: &PartBuf| {
+            let mut pairs = self.parts.windows(2);
+            pairs.any(|pair| pair[0].id == a.id && pair[1].id == b.id)
+        };
+        for idx in 1..parts.len() {
+            if parts[idx - 1].end == Some("") && !follows(&parts[idx - 1], &parts[idx]) {
+                parts[idx - 1].end = None;
+            }
+        }
+        if !is_undivided(&parts) {
+            let unit = unused_unit(&parts);
+            let divided = split_parts(&join_parts(&parts, &unit), &unit);
+            let content = |part: &PartBuf| (part.id.clone(), part.content.clone());
+            let mut divided = divided.iter().map(content);
+            if let Some(part) = parts.iter().find(|p| divided.next() != Some(content(p))) {
+                return Err(SetPartsError::Inseparable(
+                    part.id.clone().unwrap_or_default(),
+                ));
+            }
+        }
+        self.hash = OnceLock::new();
+        self.parts = parts;
+        Ok(())
+    }
+
+    /// Reads a text. `doc_parts` is the metadata field, which gives the unit of the markers that
+    /// divide the text into parts, see [`part_unit`].
+    pub(crate) fn import(&mut self, source_str: Option<&str>, doc_parts: Option<&str>) {
         // Invalidate hash
         self.hash = OnceLock::new();
 
-        match (source_str, keyword) {
+        match (source_str, part_unit(doc_parts)) {
             // Text only has one part
             (Some(text), None) => {
-                self.parts = vec![PartData {
-                    id: String::new(),
-                    content: text.to_string(),
-                }];
+                self.parts = vec![PartBuf::unnamed(text)];
             }
             // Text has multiple parts divided by XML milestones
-            (Some(text), Some(_parts)) => {
-                self.parts.clear();
-                for r in text.to_markdown(WITH_MILESTONES).regions() {
-                    if &*r.unit == "part" {
-                        // Use milestone's value (n=...) as part id
-                        let id = r.value.to_string();
-                        if self.parts.iter().any(|part| part.id == id) {
-                            warn!("Duplicate text part id '{}', skipping", id);
-                            continue;
-                        }
-                        // `export` writes a newline after each milestone and after each part.
-                        let content = r.content();
-                        let content = content.strip_prefix('\n').unwrap_or(content);
-                        let content = content.strip_suffix('\n').unwrap_or(content);
-                        self.parts.push(PartData {
-                            id,
-                            content: content.to_string(),
-                        });
-                    }
-                }
+            (Some(text), Some(unit)) => {
+                self.parts = split_parts(text, unit);
             }
             // No text
             (None, _) => {
@@ -121,55 +142,248 @@ impl TextData {
         }
     }
 
-    pub(crate) fn export(&self, keyword: &mut Option<String>) -> Option<String> {
-        if self.parts.is_empty() {
-            *keyword = None;
-            None
-        } else if self.parts.len() == 1 && self.parts[0].id.is_empty() {
-            *keyword = None;
-            Some(self.parts[0].content.clone())
-        } else {
-            // Milestones are present, so `import` must split them back into parts.
-            *keyword = Some("".to_string());
-            let mut text = String::new();
-            for PartData { id, content } in self.parts.iter() {
-                text.push_str(
-                    content
-                        .to_markdown(WITHOUT_XML)
-                        .prepend_milestone("part".into(), id, vec![])
-                        .as_ref(),
-                );
-                text.push_str("\n");
+    /// Writes the text, so that importing it with the resulting value of `doc_parts` gives the same
+    /// parts. This should be the current metadata field, which is only changed if necessary.
+    pub(crate) fn export(&self, doc_parts: &mut Option<String>) -> Option<String> {
+        let current_unit = part_unit(doc_parts.as_deref());
+        match &self.parts[..] {
+            [] => None,
+            parts if is_undivided(parts) => {
+                let text = join_parts(parts, DEFAULT_UNIT);
+                if current_unit.is_some_and(|unit| !is_undivided(&split_parts(&text, unit))) {
+                    *doc_parts = None;
+                }
+                Some(text)
             }
-            Some(text)
+            parts => {
+                if let Some(unit) = current_unit {
+                    let text = join_parts(parts, unit);
+                    if is_same_division(&split_parts(&text, unit), parts) || !is_used(unit, parts) {
+                        return Some(text);
+                    }
+                }
+                let unit = unused_unit(parts);
+                let text = join_parts(parts, &unit);
+                *doc_parts = Some(unit);
+                Some(text)
+            }
         }
     }
 }
 
-impl FromIterator<PartData> for TextData {
-    fn from_iter<T: IntoIterator<Item = PartData>>(iter: T) -> Self {
+const DEFAULT_UNIT: &str = "part";
+
+/// The unit of the markers that divide a text into parts, according to the metadata field
+/// `doc_parts`. `None` if the text is not divided.
+pub(super) fn part_unit(doc_parts: Option<&str>) -> Option<&str> {
+    // Earlier versions left the field empty
+    doc_parts.map(|unit| if unit.is_empty() { DEFAULT_UNIT } else { unit })
+}
+
+fn is_undivided(parts: &[PartBuf]) -> bool {
+    matches!(parts, [part] if part.id.is_none() && part.marker.is_none())
+}
+
+fn is_same_division(a: &[PartBuf], b: &[PartBuf]) -> bool {
+    let content = |part: &PartBuf| (part.id.clone(), part.content.clone());
+    a.iter().map(content).eq(b.iter().map(content))
+}
+
+/// Whether there are markers with this unit within the content of any part.
+fn is_used(unit: &str, parts: &[PartBuf]) -> bool {
+    parts.iter().any(|part| {
+        let content = part.content.to_markdown(WITH_MILESTONES);
+        content.regions().any(|region| &*region.unit == unit)
+    })
+}
+
+/// A unit for the markers between `parts` that their content does not use.
+fn unused_unit(parts: &[PartBuf]) -> String {
+    let numbered = (2..).map(|n| format!("{DEFAULT_UNIT}-{n}"));
+    std::iter::once(DEFAULT_UNIT.to_string())
+        .chain(numbered)
+        .find(|unit| !is_used(unit, parts))
+        .expect("the content uses a finite number of units")
+}
+
+/// Joins `parts` with markers of the given unit. Markers from a file are used as they are, unless
+/// they have another unit.
+fn join_parts(parts: &[PartBuf], unit: &str) -> String {
+    let mut text = String::new();
+    let mut previous_end = "";
+    for (idx, part) in parts.iter().enumerate() {
+        match &part.marker {
+            Some(marker) if marker.unit == unit => {
+                text.push_str(previous_end);
+                text.push_str(&marker.text);
+            }
+            // The first part does not need a marker
+            None if part.id.is_none() => {}
+            marker => {
+                // A new marker has to be on its own line
+                text.push_str(match previous_end {
+                    "" if idx > 0 => "\n",
+                    end => end,
+                });
+                // Keep blank lines before it
+                if let Some(marker) = marker {
+                    let start = marker.text.find("<milestone").unwrap_or_default();
+                    text.push_str(&marker.text[..start]);
+                }
+                let id = part.id().unwrap_or_default();
+                let marker = "".to_markdown(WITHOUT_XML);
+                text.push_str(&marker.prepend_milestone(unit, id, vec![]));
+            }
+        }
+        text.push_str(&part.content);
+        previous_end = match part.end {
+            Some(end) => end,
+            None if is_undivided(parts) => "",
+            None => "\n",
+        };
+    }
+    text.push_str(previous_end);
+    text
+}
+
+/// Splits `text` at the markers with the given unit. Exporting the parts gives the same text again.
+///
+/// Text before the first marker becomes a part without an ID. Markers whose ID is already used are
+/// left in the text.
+fn split_parts(text: &str, unit: &str) -> Vec<PartBuf> {
+    // The IDs, with the positions of the markers and of the text after them
+    let mut markers: Vec<(String, usize, usize)> = Vec::new();
+    let mut has_intro = false;
+    for region in text.to_markdown(WITH_MILESTONES).regions() {
+        if &*region.unit != unit {
+            continue;
+        }
+        let content_start = region.range.start;
+        let marker_start = text[..content_start].rfind("<milestone");
+        let marker_start = marker_start.unwrap_or(content_start);
+        if markers.is_empty() {
+            has_intro = !text[..marker_start].trim().is_empty();
+        }
+        let id = region.value.to_string();
+        if markers.iter().any(|(other, ..)| *other == id) || (has_intro && id.is_empty()) {
+            warn!("Ignoring marker with duplicate text part id '{}'", id);
+            continue;
+        }
+        markers.push((id, marker_start, content_start));
+    }
+    if markers.is_empty() {
+        return vec![PartBuf::unnamed(text)];
+    }
+
+    let mut parts = Vec::new();
+    // Blank lines before the first marker are kept along with it
+    let mut previous_end = 0;
+    if has_intro {
+        previous_end = markers[0].1;
+        parts.push(PartBuf::imported("", None, &text[..previous_end]));
+    }
+    for (idx, (id, _, content_start)) in markers.iter().enumerate() {
+        let end = markers
+            .get(idx + 1)
+            .map_or(text.len(), |(_, start, _)| *start);
+        // `export` writes a newline after each marker
+        let content = &text[*content_start..end];
+        let newline = ["\r\n", "\n"].into_iter().find(|n| content.starts_with(n));
+        let content_start = content_start + newline.map_or(0, str::len);
+        parts.push(PartBuf::imported(
+            id,
+            Some(Marker {
+                unit: unit.to_string(),
+                text: text[previous_end..content_start].to_string(),
+            }),
+            &text[content_start..end],
+        ));
+        previous_end = end;
+    }
+    parts
+}
+
+impl FromIterator<PartBuf> for TextData {
+    fn from_iter<T: IntoIterator<Item = PartBuf>>(iter: T) -> Self {
         let mut text = TextData::new();
         text.parts = iter.into_iter().collect();
         text
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub(crate) struct PartData {
-    id: String,
-    content: String,
+/// Errors of [`TextMut::set_parts`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetPartsError {
+    #[error("There are several text parts with the ID {0:?}")]
+    DuplicateId(String),
+
+    #[error("The ID of a text part is empty")]
+    EmptyId,
+
+    #[error("Only the first text part can be without an ID")]
+    UnnamedPart,
+
+    #[error("The end of text part {0:?} would not be recognized because of its content")]
+    Inseparable(String),
 }
 
-impl PartData {
+/// An owned part of a text. See [`TextMut::to_parts`] and [`TextMut::set_parts`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PartBuf {
+    id: Option<String>,
+    content: String,
+    /// The marker in the file, if there is one.
+    marker: Option<Marker>,
+    /// The line break after the content, or an empty string. `None` if the part is new.
+    end: Option<&'static str>,
+}
+
+/// A marker as it is written in a file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Marker {
+    unit: String,
+    /// Includes the line break after the marker, and any blank lines before the first one.
+    text: String,
+}
+
+impl PartBuf {
     pub fn new(id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
-            id: id.into(),
-            content: content.into(),
+            id: Some(id.into()),
+            ..Self::unnamed(content)
         }
     }
 
-    pub fn id(&self) -> &str {
-        &self.id
+    fn unnamed(content: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            content: content.into(),
+            marker: None,
+            end: None,
+        }
+    }
+
+    /// `content` includes the line break at its end, if there is one.
+    fn imported(id: &str, marker: Option<Marker>, content: &str) -> Self {
+        let line_break = ["\r\n", "\n"].into_iter().find(|n| content.ends_with(n));
+        let end = line_break.unwrap_or_default();
+        Self {
+            id: Some(id.to_string()).filter(|id| !id.is_empty()),
+            content: content[..content.len() - end.len()].to_string(),
+            marker,
+            end: Some(end),
+        }
+    }
+
+    /// `None` if the text is not divided into parts, or if this is the text before the first marker.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    pub fn set_id(&mut self, id: impl Into<String>) {
+        self.id = Some(id.into());
+        // It has the old ID
+        self.marker = None;
     }
 
     pub fn content(&self) -> &str {
@@ -192,8 +406,8 @@ impl<'a, C> Text<'a, C> {
         self.data.hash()
     }
 
-    pub(crate) fn export(&self, keyword: &mut Option<String>) -> Option<String> {
-        self.data.export(keyword)
+    pub(crate) fn export(&self, doc_parts: &mut Option<String>) -> Option<String> {
+        self.data.export(doc_parts)
     }
 }
 
@@ -231,8 +445,9 @@ impl<'a> Text<'a, &'a cache::ChunkCache> {
         self.parts().flat_map(|part| part.chunks())
     }
 
-    pub fn part(&self, part_id: &str) -> Option<Part<'_, &[ChunkData]>> {
-        self.parts().find(|part| part.id() == part_id)
+    pub fn part<'i>(&self, id: impl Into<Option<&'i str>>) -> Option<Part<'_, &[ChunkData]>> {
+        let id = id.into();
+        self.parts().find(|part| part.id() == id)
     }
 
     pub fn parts(&self) -> impl ExactSizeIterator<Item = Part<'_, &[ChunkData]>> {
@@ -249,8 +464,9 @@ impl<'a> Text<'a, &'a mut cache::ChunkCache> {
         self.parts().flat_map(|part| part.chunks())
     }
 
-    pub fn part(&self, part_id: &str) -> Option<Part<'_, &[ChunkData]>> {
-        self.parts().find(|part| part.id() == part_id)
+    pub fn part<'i>(&self, id: impl Into<Option<&'i str>>) -> Option<Part<'_, &[ChunkData]>> {
+        let id = id.into();
+        self.parts().find(|part| part.id() == id)
     }
 
     pub fn parts(&self) -> impl ExactSizeIterator<Item = Part<'_, &[ChunkData]>> {
@@ -268,7 +484,7 @@ impl<'a> Text<'a, &'a mut cache::ChunkCache> {
         let mut offset = 0;
         data.parts.iter().map(move |part| {
             let range = index
-                .get(part.id())
+                .get(part.id().unwrap_or_default())
                 .cloned()
                 .expect("text part should have been chunked");
             debug_assert_eq!(
@@ -288,12 +504,12 @@ impl<'a> Text<'a, &'a mut cache::ChunkCache> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Part<'a, C = ()> {
-    data: &'a PartData,
+    data: &'a PartBuf,
     chunks: C,
 }
 
 impl<'a, C> Part<'a, C> {
-    pub fn id(&self) -> &'a str {
+    pub fn id(&self) -> Option<&'a str> {
         self.data.id()
     }
 
@@ -312,8 +528,33 @@ impl TextMut<'_> {
         self.data.hash()
     }
 
-    pub fn push_part(&mut self, id: impl Into<String>, content: impl Into<String>) {
-        self.data.push_part(id, content);
+    /// Replaces the whole text with one that is not divided into parts.
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.data.set_text(text.into());
+    }
+
+    /// Replaces the whole text with the given parts. To rearrange or delete parts, or to add some,
+    /// start with [`Self::to_parts`].
+    ///
+    /// # Errors
+    ///
+    /// Each part needs a unique ID. Only the first one can be without, if it was so before. In case of
+    /// an error, the text stays as it is.
+    pub fn set_parts(
+        &mut self,
+        parts: impl IntoIterator<Item = PartBuf>,
+    ) -> Result<(), SetPartsError> {
+        self.data.set_parts(parts.into_iter().collect())
+    }
+
+    /// Returns a copy of all parts. A text that is not divided has one part without an ID, or none if
+    /// it is empty.
+    pub fn to_parts(&self) -> Vec<PartBuf> {
+        self.data.parts.clone()
+    }
+
+    pub fn part_mut(&mut self, id: &str) -> Option<PartMut<'_>> {
+        self.parts_mut().find(|part| part.id() == Some(id))
     }
 
     pub fn parts_mut(&mut self) -> impl ExactSizeIterator<Item = PartMut<'_>> {
@@ -325,11 +566,11 @@ impl TextMut<'_> {
 
 #[derive(Debug)]
 pub struct PartMut<'a> {
-    data: &'a mut PartData,
+    data: &'a mut PartBuf,
 }
 
 impl PartMut<'_> {
-    pub fn id(&self) -> &str {
+    pub fn id(&self) -> Option<&str> {
         self.data.id()
     }
 
@@ -401,7 +642,7 @@ mod tests {
     }
 
     fn sample_text() -> TextData {
-        [PartData::new("a", "hello world"), PartData::new("b", "xyz")]
+        [PartBuf::new("a", "hello world"), PartBuf::new("b", "xyz")]
             .into_iter()
             .collect()
     }
@@ -466,7 +707,7 @@ mod tests {
 
         let seen: Vec<(String, Vec<String>)> = view
             .parts_mut()
-            .map(|part| (part.id().to_string(), contents(part.chunks())))
+            .map(|part| (part.id().unwrap().to_string(), contents(part.chunks())))
             .collect();
 
         assert_eq!(
@@ -489,7 +730,7 @@ mod tests {
         {
             let mut view = text.view().with_chunks(&mut cache, &chunker()).unwrap();
             for mut part in view.parts_mut() {
-                if part.id() == "b" {
+                if part.id() == Some("b") {
                     part.chunks_mut()[0].set_embedding(&embedder_id, Embedding(vec![1.0]));
                 }
             }
@@ -512,15 +753,300 @@ mod tests {
         {
             let mut view = text.view_mut();
             for mut part in view.parts_mut() {
-                if part.id() == "a" {
+                if part.id() == Some("a") {
                     part.content_mut().push_str("!");
                 }
             }
         }
 
         assert_ne!(text.hash(), before);
-        assert_eq!(text.part_data()[0].id(), "a");
+        assert_eq!(text.part_data()[0].id(), Some("a"));
         assert_eq!(text.part_data()[0].content(), "hello world!");
         assert_eq!(text.part_data()[1].content(), "xyz");
+    }
+
+    fn import(text: &str) -> TextData {
+        let mut data = TextData::new();
+        data.import(Some(text), Some(""));
+        data
+    }
+
+    fn parts(data: &TextData) -> Vec<(&str, &str)> {
+        let parts = data.parts.iter();
+        parts
+            .map(|p| (p.id().unwrap_or("-"), p.content()))
+            .collect()
+    }
+
+    #[test]
+    fn text_before_the_first_part_marker_is_a_part_without_id() {
+        let data = import("intro\n<milestone unit=\"part\" n=\"1\" />\none\n");
+        assert_eq!(parts(&data), [("-", "intro"), ("1", "one")]);
+    }
+
+    #[test]
+    fn marker_with_duplicate_id_stays_in_the_text() {
+        let data = import(
+            "<milestone unit=\"part\" n=\"1\" />\none\n<milestone unit=\"part\" n=\"1\" />\nmore\n",
+        );
+        assert_eq!(
+            parts(&data),
+            [("1", "one\n<milestone unit=\"part\" n=\"1\" />\nmore")]
+        );
+    }
+
+    #[test]
+    fn importing_and_exporting_changes_nothing() {
+        for text in [
+            "no markers\n",
+            "",
+            "<milestone unit=\"part\" n=\"1\" />\none\n<milestone unit=\"part\" n=\"2\" />\ntwo\n",
+            // Text before the first marker
+            "intro\n\n<milestone unit=\"part\" n=\"1\" />\none\n",
+            "\n\n<milestone unit=\"part\" n=\"1\" />\none\n",
+            // Other ways to write markers
+            "<milestone n='1' unit='part'/>\n\none\n\n\n<milestone unit=\"part\" n=\"2\" x=\"y\"/>\ntwo",
+            "one <milestone unit=\"part\" n=\"1\"/> two",
+            "<milestone unit=\"part\" n=\"\" />\none\n",
+            // Windows line endings
+            "intro\r\n<milestone unit=\"part\" n=\"1\" />\r\none\r\n",
+            // Duplicate IDs
+            "<milestone unit=\"part\" n=\"1\" />\na\n<milestone unit=\"part\" n=\"1\" />\nb\n<milestone unit=\"part\" n=\"2\" />\nc\n",
+            "a\n<milestone unit=\"part\" n=\"\" />\nb\n",
+            // Another unit
+            "<milestone unit=\"part\" n=\"1\" />\n<milestone unit=\"page\" n=\"1\" />\na\n<milestone unit=\"page\" n=\"2\" />\nb\n",
+        ] {
+            let mut unit = Some(String::new());
+            assert_eq!(import(text).export(&mut unit).as_deref(), Some(text));
+            assert_eq!(unit.as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn windows_line_endings_around_markers_are_not_part_of_the_content() {
+        let data = import("<milestone unit=\"part\" n=\"1\" />\r\none\r\n");
+        assert_eq!(parts(&data), [("1", "one")]);
+    }
+
+    #[test]
+    fn part_added_after_text_without_final_newline_can_be_imported() {
+        let mut data = import("<milestone unit=\"part\" n=\"1\" />\none");
+        data.parts.push(PartBuf::new("2", "two"));
+        let text = data.export(&mut None).unwrap();
+        assert_eq!(parts(&import(&text)), [("1", "one"), ("2", "two")]);
+    }
+
+    fn import_with_unit(text: &str, unit: &str) -> TextData {
+        let mut data = TextData::new();
+        data.import(Some(text), Some(unit));
+        data
+    }
+
+    #[test]
+    fn text_is_divided_by_the_given_unit() {
+        let text = "<milestone unit=\"page\" n=\"1\" />\none <milestone unit=\"part\" n=\"x\" />\n<milestone unit=\"page\" n=\"2\" />\ntwo\n";
+        let data = import_with_unit(text, "page");
+        assert_eq!(
+            parts(&data),
+            [
+                ("1", "one <milestone unit=\"part\" n=\"x\" />"),
+                ("2", "two")
+            ]
+        );
+        let mut unit = Some("page".to_string());
+        assert_eq!(data.export(&mut unit).as_deref(), Some(text));
+        assert_eq!(unit.as_deref(), Some("page"));
+    }
+
+    #[test]
+    fn unit_is_part_unless_the_content_uses_it() {
+        const MARKER: &str = "<milestone unit=\"part\" n=\"9\" />";
+        for (content, expected) in [("two", "part"), (MARKER, "part-2")] {
+            let data: TextData = [PartBuf::new("1", "one"), PartBuf::new("2", content)]
+                .into_iter()
+                .collect();
+            let mut unit = None;
+            let text = data.export(&mut unit).unwrap();
+            assert_eq!(unit.as_deref(), Some(expected));
+            assert_eq!(
+                parts(&import_with_unit(&text, expected)),
+                [("1", "one"), ("2", content)]
+            );
+        }
+    }
+
+    #[test]
+    fn unit_changes_if_new_content_uses_it() {
+        const MARKER: &str = "<milestone unit=\"part\" n=\"9\" />";
+        let mut data = import("intro\n\n<milestone unit=\"part\" n=\"1\"/>\none\n");
+        *data.parts_mut()[1].content_mut() = MARKER.to_string();
+        let mut unit = Some(String::new());
+        let text = data.export(&mut unit).unwrap();
+        assert_eq!(unit.as_deref(), Some("part-2"));
+        assert_eq!(
+            text,
+            format!("intro\n\n<milestone unit=\"part-2\" n=\"1\" />\n{MARKER}\n")
+        );
+    }
+
+    #[test]
+    fn parts_can_contain_html() {
+        for html in ["<table><tr><td>1</td></tr></table>", "a <b>c</b>", "<div>"] {
+            let data: TextData = [
+                PartBuf::new("1", html),
+                PartBuf::new("2", html),
+                PartBuf::new("3", "text"),
+            ]
+            .into_iter()
+            .collect();
+            let text = data.export(&mut None).unwrap();
+            assert_eq!(
+                parts(&import(&text)),
+                [("1", html), ("2", html), ("3", "text")]
+            );
+        }
+    }
+
+    #[test]
+    fn undivided_text_with_markers_stays_undivided() {
+        let mut data = import("text");
+        *data.parts_mut()[0].content_mut() = "<milestone unit=\"part\" n=\"1\" />".to_string();
+        let mut unit = Some(String::new());
+        data.export(&mut unit);
+        assert_eq!(unit, None);
+    }
+
+    #[test]
+    fn part_ids_can_contain_any_characters() {
+        for id in [
+            "Costs \"2024\" & <more>",
+            "it's",
+            "&quot;",
+            "two\n\nlines",
+            "ü",
+        ] {
+            let data: TextData = [PartBuf::new("1", "one"), PartBuf::new(id, "two")]
+                .into_iter()
+                .collect();
+            let text = data.export(&mut None).unwrap();
+            assert_eq!(parts(&import(&text)), [("1", "one"), (id, "two")], "{text}");
+        }
+    }
+
+    fn set_parts(text: &str, parts: Vec<PartBuf>) -> Result<TextData, SetPartsError> {
+        let mut data = import(text);
+        data.view_mut().set_parts(parts)?;
+        Ok(data)
+    }
+
+    const THREE_PARTS: &str = "<milestone unit=\"part\" n=\"1\"/>\none\n<milestone unit=\"part\" n=\"2\" x=\"y\"/>\ntwo\n<milestone unit=\"part\" n=\"3\"/>\nthree";
+
+    #[test]
+    fn parts_can_be_rearranged_and_deleted() {
+        let mut data = import(THREE_PARTS);
+        let mut parts = data.view_mut().to_parts();
+        parts.remove(0);
+        parts.reverse();
+        data.view_mut().set_parts(parts).unwrap();
+        // The markers stay as they were
+        assert_eq!(
+            data.export(&mut Some(String::new())).unwrap(),
+            "<milestone unit=\"part\" n=\"3\"/>\nthree\n<milestone unit=\"part\" n=\"2\" x=\"y\"/>\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn part_can_get_a_new_id() {
+        let mut data = import(THREE_PARTS);
+        let mut parts = data.view_mut().to_parts();
+        parts[1].set_id("new");
+        data.view_mut().set_parts(parts).unwrap();
+        let text = data.export(&mut None).unwrap();
+        assert_eq!(
+            self::parts(&import(&text)),
+            [("1", "one"), ("new", "two"), ("3", "three")]
+        );
+    }
+
+    #[test]
+    fn parts_can_be_added_to_undivided_text() {
+        let mut data = import("text");
+        let mut parts = data.view_mut().to_parts();
+        parts.push(PartBuf::new("1", "one"));
+        data.view_mut().set_parts(parts).unwrap();
+        assert_eq!(
+            data.export(&mut None).unwrap(),
+            "text\n<milestone unit=\"part\" n=\"1\" />\none\n"
+        );
+    }
+
+    #[test]
+    fn parts_from_text_with_another_unit_can_be_used() {
+        let page = "<milestone unit=\"page\" n=\"9\"/>\nnine\n";
+        let mut other = import_with_unit(page, "page");
+        let mut parts = import(THREE_PARTS).view_mut().to_parts();
+        parts.extend(other.view_mut().to_parts());
+        let data = set_parts(THREE_PARTS, parts).unwrap();
+        let mut unit = Some("part".to_string());
+        let text = data.export(&mut unit).unwrap();
+        assert_eq!(
+            self::parts(&import_with_unit(&text, &unit.unwrap())),
+            [("1", "one"), ("2", "two"), ("3", "three"), ("9", "nine")]
+        );
+    }
+
+    #[test]
+    fn invalid_parts_are_refused_and_change_nothing() {
+        let unnamed = import("intro").view_mut().to_parts().remove(0);
+        let new = |id: &str| PartBuf::new(id, "new");
+        for (parts, expected) in [
+            (
+                vec![new("a"), new("a")],
+                SetPartsError::DuplicateId("a".into()),
+            ),
+            (vec![new("a"), new("")], SetPartsError::EmptyId),
+            (vec![new("a"), unnamed], SetPartsError::UnnamedPart),
+            // The comment only ends in the next part
+            (
+                vec![PartBuf::new("a", "<!-- open"), PartBuf::new("b", "-->")],
+                SetPartsError::Inseparable("a".into()),
+            ),
+            // So does the code block
+            (
+                vec![PartBuf::new("a", "```\ncode"), PartBuf::new("b", "```")],
+                SetPartsError::Inseparable("a".into()),
+            ),
+        ] {
+            let mut data = import(THREE_PARTS);
+            assert_eq!(data.view_mut().set_parts(parts), Err(expected));
+            assert_eq!(data, import(THREE_PARTS));
+        }
+    }
+
+    #[test]
+    fn unclosed_tags_do_not_hide_the_next_marker() {
+        for content in ["<!-- open", "a <!b", "a <? b", "<![CDATA[ a", "<div"] {
+            let parts = vec![PartBuf::new("1", content), PartBuf::new("2", "two")];
+            let data = set_parts("", parts).expect(content);
+            let text = data.export(&mut None).unwrap();
+            assert_eq!(self::parts(&import(&text)), [("1", content), ("2", "two")]);
+        }
+    }
+
+    #[test]
+    fn set_text_replaces_all_parts() {
+        let mut data = import(THREE_PARTS);
+        data.view_mut().set_text("new");
+        let mut unit = Some(String::new());
+        assert_eq!(data.export(&mut unit).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn part_mut_finds_part_by_id() {
+        let mut data = import(THREE_PARTS);
+        let mut text = data.view_mut();
+        text.part_mut("2").unwrap().content_mut().push('!');
+        assert!(text.part_mut("missing").is_none());
+        assert_eq!(parts(&data)[1], ("2", "two!"));
     }
 }
