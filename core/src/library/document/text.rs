@@ -87,32 +87,11 @@ impl TextData {
         match (source_str, keyword) {
             // Text only has one part
             (Some(text), None) => {
-                self.parts = vec![PartData {
-                    id: String::new(),
-                    content: text.to_string(),
-                }];
+                self.parts = vec![PartData::new("", text)];
             }
             // Text has multiple parts divided by XML milestones
             (Some(text), Some(_parts)) => {
-                self.parts.clear();
-                for r in text.to_markdown(WITH_MILESTONES).regions() {
-                    if &*r.unit == "part" {
-                        // Use milestone's value (n=...) as part id
-                        let id = r.value.to_string();
-                        if self.parts.iter().any(|part| part.id == id) {
-                            warn!("Duplicate text part id '{}', skipping", id);
-                            continue;
-                        }
-                        // `export` writes a newline after each milestone and after each part.
-                        let content = r.content();
-                        let content = content.strip_prefix('\n').unwrap_or(content);
-                        let content = content.strip_suffix('\n').unwrap_or(content);
-                        self.parts.push(PartData {
-                            id,
-                            content: content.to_string(),
-                        });
-                    }
-                }
+                self.parts = split_parts(text);
             }
             // No text
             (None, _) => {
@@ -122,28 +101,97 @@ impl TextData {
     }
 
     pub(crate) fn export(&self, keyword: &mut Option<String>) -> Option<String> {
-        if self.parts.is_empty() {
-            *keyword = None;
-            None
-        } else if self.parts.len() == 1 && self.parts[0].id.is_empty() {
-            *keyword = None;
-            Some(self.parts[0].content.clone())
-        } else {
-            // Milestones are present, so `import` must split them back into parts.
-            *keyword = Some("".to_string());
-            let mut text = String::new();
-            for PartData { id, content } in self.parts.iter() {
-                text.push_str(
-                    content
-                        .to_markdown(WITHOUT_XML)
-                        .prepend_milestone("part".into(), id, vec![])
-                        .as_ref(),
-                );
-                text.push_str("\n");
+        match &self.parts[..] {
+            [] => {
+                *keyword = None;
+                None
             }
-            Some(text)
+            [part]
+                if part.id.is_empty() && part.marker.as_deref().unwrap_or_default().is_empty() =>
+            {
+                *keyword = None;
+                Some(part.content.clone() + part.end.unwrap_or_default())
+            }
+            parts => {
+                // Milestones are present, so `import` must split them back into parts.
+                *keyword = Some("".to_string());
+                let mut text = String::new();
+                for (idx, part) in parts.iter().enumerate() {
+                    match &part.marker {
+                        Some(marker) => text.push_str(marker),
+                        None => text.push_str(
+                            "".to_markdown(WITHOUT_XML)
+                                .prepend_milestone("part", &part.id, vec![])
+                                .as_ref(),
+                        ),
+                    }
+                    text.push_str(&part.content);
+                    // A new marker has to be on its own line
+                    let is_before_new = parts.get(idx + 1).is_some_and(|p| p.marker.is_none());
+                    text.push_str(match part.end {
+                        Some("") if is_before_new => "\n",
+                        Some(end) => end,
+                        None => "\n",
+                    });
+                }
+                Some(text)
+            }
         }
     }
+}
+
+/// Splits `text` at its part markers. Exporting the parts gives the same text again.
+///
+/// Text before the first marker becomes a part with an empty ID. Markers whose ID is already used
+/// are left in the text.
+fn split_parts(text: &str) -> Vec<PartData> {
+    // The IDs, with the positions of the markers and of the text after them
+    let mut markers: Vec<(String, usize, usize)> = Vec::new();
+    let mut has_intro = false;
+    for region in text.to_markdown(WITH_MILESTONES).regions() {
+        if &*region.unit != "part" {
+            continue;
+        }
+        let content_start = region.range.start;
+        let marker_start = text[..content_start].rfind("<milestone");
+        let marker_start = marker_start.unwrap_or(content_start);
+        if markers.is_empty() {
+            has_intro = !text[..marker_start].trim().is_empty();
+        }
+        let id = region.value.to_string();
+        if markers.iter().any(|(other, ..)| *other == id) || (has_intro && id.is_empty()) {
+            warn!("Ignoring marker with duplicate text part id '{}'", id);
+            continue;
+        }
+        markers.push((id, marker_start, content_start));
+    }
+    if markers.is_empty() {
+        return vec![PartData::new("", text)];
+    }
+
+    let mut parts = Vec::new();
+    // Blank lines before the first marker are kept along with it
+    let mut previous_end = 0;
+    if has_intro {
+        previous_end = markers[0].1;
+        parts.push(PartData::imported("", "", &text[..previous_end]));
+    }
+    for (idx, (id, _, content_start)) in markers.iter().enumerate() {
+        let end = markers
+            .get(idx + 1)
+            .map_or(text.len(), |(_, start, _)| *start);
+        // `export` writes a newline after each marker
+        let content = &text[*content_start..end];
+        let newline = ["\r\n", "\n"].into_iter().find(|n| content.starts_with(n));
+        let content_start = content_start + newline.map_or(0, str::len);
+        parts.push(PartData::imported(
+            id,
+            &text[previous_end..content_start],
+            &text[content_start..end],
+        ));
+        previous_end = end;
+    }
+    parts
 }
 
 impl FromIterator<PartData> for TextData {
@@ -158,6 +206,11 @@ impl FromIterator<PartData> for TextData {
 pub(crate) struct PartData {
     id: String,
     content: String,
+    /// The marker as it is written in the file, along with the line break after it. Empty for text
+    /// before the first marker. `None` if the part is new, so that there is no marker yet.
+    marker: Option<String>,
+    /// The line break after the content, or an empty string. `None` if the part is new.
+    end: Option<&'static str>,
 }
 
 impl PartData {
@@ -165,6 +218,20 @@ impl PartData {
         Self {
             id: id.into(),
             content: content.into(),
+            marker: None,
+            end: None,
+        }
+    }
+
+    /// `content` includes the line break at its end, if there is one.
+    fn imported(id: &str, marker: &str, content: &str) -> Self {
+        let line_break = ["\r\n", "\n"].into_iter().find(|n| content.ends_with(n));
+        let end = line_break.unwrap_or_default();
+        Self {
+            id: id.to_string(),
+            content: content[..content.len() - end.len()].to_string(),
+            marker: Some(marker.to_string()),
+            end: Some(end),
         }
     }
 
@@ -522,5 +589,71 @@ mod tests {
         assert_eq!(text.part_data()[0].id(), "a");
         assert_eq!(text.part_data()[0].content(), "hello world!");
         assert_eq!(text.part_data()[1].content(), "xyz");
+    }
+
+    fn import(text: &str) -> TextData {
+        let mut data = TextData::new();
+        data.import(Some(text), Some(""));
+        data
+    }
+
+    fn parts(data: &TextData) -> Vec<(&str, &str)> {
+        data.parts.iter().map(|p| (p.id(), p.content())).collect()
+    }
+
+    #[test]
+    fn text_before_the_first_part_marker_is_a_part_without_id() {
+        let data = import("intro\n<milestone unit=\"part\" n=\"1\" />\none\n");
+        assert_eq!(parts(&data), [("", "intro"), ("1", "one")]);
+    }
+
+    #[test]
+    fn marker_with_duplicate_id_stays_in_the_text() {
+        let data = import(
+            "<milestone unit=\"part\" n=\"1\" />\none\n<milestone unit=\"part\" n=\"1\" />\nmore\n",
+        );
+        assert_eq!(
+            parts(&data),
+            [("1", "one\n<milestone unit=\"part\" n=\"1\" />\nmore")]
+        );
+    }
+
+    #[test]
+    fn importing_and_exporting_changes_nothing() {
+        for text in [
+            "no markers\n",
+            "",
+            "<milestone unit=\"part\" n=\"1\" />\none\n<milestone unit=\"part\" n=\"2\" />\ntwo\n",
+            // Text before the first marker
+            "intro\n\n<milestone unit=\"part\" n=\"1\" />\none\n",
+            "\n\n<milestone unit=\"part\" n=\"1\" />\none\n",
+            // Other ways to write markers
+            "<milestone n='1' unit='part'/>\n\none\n\n\n<milestone unit=\"part\" n=\"2\" x=\"y\"/>\ntwo",
+            "one <milestone unit=\"part\" n=\"1\"/> two",
+            "<milestone unit=\"part\" n=\"\" />\none\n",
+            // Windows line endings
+            "intro\r\n<milestone unit=\"part\" n=\"1\" />\r\none\r\n",
+            // Duplicate IDs
+            "<milestone unit=\"part\" n=\"1\" />\na\n<milestone unit=\"part\" n=\"1\" />\nb\n<milestone unit=\"part\" n=\"2\" />\nc\n",
+            "a\n<milestone unit=\"part\" n=\"\" />\nb\n",
+            // Another unit
+            "<milestone unit=\"part\" n=\"1\" />\n<milestone unit=\"page\" n=\"1\" />\na\n<milestone unit=\"page\" n=\"2\" />\nb\n",
+        ] {
+            assert_eq!(import(text).export(&mut None).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn windows_line_endings_around_markers_are_not_part_of_the_content() {
+        let data = import("<milestone unit=\"part\" n=\"1\" />\r\none\r\n");
+        assert_eq!(parts(&data), [("1", "one")]);
+    }
+
+    #[test]
+    fn part_added_after_text_without_final_newline_can_be_imported() {
+        let mut data = import("<milestone unit=\"part\" n=\"1\" />\none");
+        data.push_part("2", "two");
+        let text = data.export(&mut None).unwrap();
+        assert_eq!(parts(&import(&text)), [("1", "one"), ("2", "two")]);
     }
 }

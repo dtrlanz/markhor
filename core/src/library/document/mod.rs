@@ -3469,6 +3469,25 @@ text"
     }
 
     #[tokio::test]
+    async fn saving_keeps_text_before_the_first_part_marker() {
+        const TEXT: &str = "---\ndoc_parts: ''\n---\nmy introduction\n\n<milestone unit=\"part\" n=\"1\"/>\none\n<milestone unit=\"part\" n=\"2\"/>\ntwo\n";
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => TEXT,
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "doc.md").await;
+        let mut text = doc.text_mut().await.unwrap();
+        let mut last = text.parts_mut().last().unwrap();
+        *last.content_mut() = "changed".to_string();
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(
+            read_file(&dir, "doc.md").await,
+            TEXT.replace("two", "changed")
+        );
+    }
+
+    #[tokio::test]
     async fn creating_from_markdown_merges_front_matter() {
         let dir = TempTree::new(fs_tree! {}).await.unwrap();
         let collection = Collection::open(&dir).await.unwrap();
