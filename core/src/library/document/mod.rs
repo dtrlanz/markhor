@@ -27,9 +27,11 @@ mod cache;
 pub mod chunks;
 mod front_matter;
 mod links;
+mod relink;
 mod sidecar;
 pub mod text;
 pub use links::{Backlink, Backlinks};
+pub use relink::{LinkChanges, LinkUpdate, ManualLink, ManualLinkReason};
 pub use sidecar::TextLocation;
 pub use text::{Part, Text, TextMut};
 
@@ -62,6 +64,15 @@ enum Storage {
     /// Nowhere, since the source is not Markdown and has no sidecar. The text is in the source file
     /// if that is a text file, and otherwise there is none.
     None,
+}
+
+/// How to move a document, see [`Document::move_to`]. All paths are absolute.
+#[derive(Debug)]
+struct MovePlan {
+    new_path: PathBuf,
+    new_storage: Storage,
+    /// The old and new paths of all files and directories to rename.
+    moves: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The text of a document, together with what was on disk when it was last loaded or saved.
@@ -889,7 +900,7 @@ impl Document {
     ///
     /// This takes along the sidecar, the attachments directory and the cache. The directory keeps its
     /// name, so links to the attachments stay valid. Other relative links, in this document or to it,
-    /// are not updated. Unsaved changes stay unsaved.
+    /// are not updated, see [`Self::move_and_update_links`]. Unsaved changes stay unsaved.
     ///
     /// # Errors
     ///
@@ -898,7 +909,12 @@ impl Document {
     /// move. In case of an error, the document stays where it was.
     #[instrument(skip(self, path), fields(from = %self.path().display(), to = %path.as_ref().display()), err(level = "debug"))]
     pub async fn move_to(&mut self, path: impl AsRef<Path>) -> Result<(), AccessLibraryError> {
-        let path = path.as_ref();
+        let plan = self.plan_move(path.as_ref()).await?;
+        self.carry_out(plan).await
+    }
+
+    /// Checks whether the document can be moved to `path`, and what this involves.
+    async fn plan_move(&self, path: &Path) -> Result<MovePlan, AccessLibraryError> {
         let old_path = self.absolute_path.clone();
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(AccessLibraryError::InvalidDocumentName(path.to_path_buf()));
@@ -962,9 +978,17 @@ impl Document {
             }
         }
 
-        rename_all(&moves).await?;
-        self.absolute_path = new_path;
-        self.storage = new_storage;
+        Ok(MovePlan {
+            new_path,
+            new_storage,
+            moves,
+        })
+    }
+
+    async fn carry_out(&mut self, plan: MovePlan) -> Result<(), AccessLibraryError> {
+        rename_all(&plan.moves).await?;
+        self.absolute_path = plan.new_path;
+        self.storage = plan.new_storage;
         self.metadata_hash = OnceLock::new();
         self.cache
             .move_to(&self.absolute_path, &self.collection)

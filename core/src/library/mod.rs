@@ -21,6 +21,10 @@ pub use document::{
     ChunkDocumentError,
     Document,
     DocumentMetadata,
+    LinkChanges,
+    LinkUpdate,
+    ManualLink,
+    ManualLinkReason,
     NewSource,
     OnTextConflict,
     Part,
@@ -87,6 +91,9 @@ pub enum AccessLibraryError {
 
     #[error("Cannot move {from} to {to} because the file extension would change")]
     ExtensionChanged { from: PathBuf, to: PathBuf },
+
+    #[error("{0} has unsaved changes")]
+    UnsavedChanges(PathBuf),
 
     #[error("Cannot create a separate metadata file for {0}: {1}")]
     SidecarNotSupported(PathBuf, &'static str),

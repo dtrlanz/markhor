@@ -71,13 +71,6 @@ impl Document {
         Ok(backlinks)
     }
 
-    /// Whether `backlink` leads to this document or to one of its attachments.
-    ///
-    /// After [`Self::move_to`], this tells which of the earlier backlinks still work.
-    pub async fn is_target_of(&self, backlink: &Backlink) -> Result<bool, AccessLibraryError> {
-        Ok(self.link_targets().await?.contain(backlink))
-    }
-
     async fn link_targets(&self) -> Result<LinkTargets<'_>, AccessLibraryError> {
         let mut files = vec![self.absolute_path.clone()];
         files.extend(self.sidecar_path().map(Path::to_path_buf));
@@ -136,7 +129,7 @@ impl Document {
     }
 
     /// Absolute path to the file holding the text, if that is Markdown.
-    fn markdown_file(&self) -> Option<&Path> {
+    pub(super) fn markdown_file(&self) -> Option<&Path> {
         match &self.storage {
             Storage::FrontMatter => Some(&self.absolute_path),
             Storage::Sidecar {
@@ -186,7 +179,7 @@ impl LinkTargets<'_> {
 /// The absolute path that `target` leads to if used in the document at `source`, which is a path
 /// within the collection at `root`. `None` if it does not lead to a file. Targets starting with `/`
 /// are relative to the collection.
-fn resolve(root: &Path, source: &Path, target: &str) -> Option<PathBuf> {
+pub(super) fn resolve(root: &Path, source: &Path, target: &str) -> Option<PathBuf> {
     let target = target.split('#').next().unwrap_or_default();
     if target.is_empty() || has_scheme(target) {
         return None;
@@ -199,7 +192,7 @@ fn resolve(root: &Path, source: &Path, target: &str) -> Option<PathBuf> {
 }
 
 /// Appends the relative path `target` to `folder`, resolving `.` and `..`.
-fn join(folder: &Path, target: &str) -> Option<PathBuf> {
+pub(super) fn join(folder: &Path, target: &str) -> Option<PathBuf> {
     let mut path = folder.to_path_buf();
     for component in Path::new(target).components() {
         match component {
@@ -215,7 +208,7 @@ fn join(folder: &Path, target: &str) -> Option<PathBuf> {
 }
 
 /// Some editors leave out the extension of Markdown files in links.
-fn with_md(path: &Path) -> PathBuf {
+pub(super) fn with_md(path: &Path) -> PathBuf {
     path.with_added_extension("md")
 }
 
@@ -439,54 +432,6 @@ mod tests {
                 PathBuf::from("cannot-open.md"),
                 Path::new("folder").join("cannot-read-text.md"),
             ]
-        );
-    }
-
-    /// The targets of backlinks to the document at `from` that no longer work after moving it.
-    async fn broken_by_move(dir: &TempTree<'_>, from: &str, to: &str) -> Vec<String> {
-        let mut doc = open_doc(dir, from).await;
-        let backlinks = doc.backlinks().await.unwrap();
-        doc.move_to(to).await.unwrap();
-        let mut broken = Vec::new();
-        for backlink in backlinks.links {
-            if !doc.is_target_of(&backlink).await.unwrap() {
-                broken.push(backlink.link.target);
-            }
-        }
-        broken
-    }
-
-    #[tokio::test]
-    async fn moving_breaks_only_wiki_links_that_name_the_folder() {
-        let dir = TempTree::new(fs_tree! {
-            "notes" => {
-                "note.md" => "text",
-            },
-            "index.md" => "[[note]] [[notes/note]] [x](notes/note.md)",
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            broken_by_move(&dir, "notes/note.md", "note.md").await,
-            ["notes/note", "notes/note.md"]
-        );
-    }
-
-    #[tokio::test]
-    async fn renaming_does_not_break_links_to_attachments() {
-        let dir = TempTree::new(fs_tree! {
-            "scan.pdf" => "%PDF",
-            "scan.md" => SCAN_SIDECAR,
-            "scan_files" => {
-                "a.png" => "a",
-            },
-            "index.md" => "[x](scan.pdf) [[scan]] ![](scan_files/a.png)",
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            broken_by_move(&dir, "scan.pdf", "report.pdf").await,
-            ["scan.pdf", "scan"]
         );
     }
 

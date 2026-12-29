@@ -1,0 +1,1133 @@
+//! Keeping links intact when a document is moved.
+//!
+//! The aim is that every link leads to the same file after the move as before. This concerns links to
+//! the moved files, relative links in the moved document, and wiki links whose meaning changes because
+//! a name becomes ambiguous or is no longer so.
+
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::{Component, Path, PathBuf},
+};
+
+use serde_yaml_ng::Value;
+use tokio::fs;
+
+use super::{
+    Document, MovePlan, front_matter,
+    links::{join, resolve, with_md},
+};
+use crate::{
+    library::{AccessLibraryError, COLLECTION_CONFIG_DIR, HashValue},
+    markdown::{Link, ToMarkdown, WITH_MILESTONES},
+};
+
+/// What moving a document does to the links in its collection. Documents are given by their path
+/// within the collection after the move.
+#[derive(Debug, Default)]
+pub struct LinkChanges {
+    /// Links that have to be updated, in the order of their documents.
+    pub updates: Vec<LinkUpdate>,
+    /// Links that have to be updated, but only by hand.
+    pub manual: Vec<ManualLink>,
+    /// Documents that could not be searched.
+    pub unreadable: Vec<PathBuf>,
+
+    /// Changes to the text of other documents.
+    edits: Vec<FileEdits>,
+    /// Changes to the text of the moved document.
+    own_edits: Option<FileEdits>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkUpdate {
+    pub source: PathBuf,
+    pub old_target: String,
+    pub new_target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualLink {
+    pub source: PathBuf,
+    pub target: String,
+    pub reason: ManualLinkReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualLinkReason {
+    /// It was not clear which of several files the wiki link meant.
+    Ambiguous,
+    /// The link is in the metadata, which is not updated.
+    InMetadata,
+    /// The link has escaped characters, or the new target cannot be written as such a link.
+    Unsupported,
+}
+
+/// Changes to a file. They are made directly in the file instead of saving the document, so that
+/// everything else is certain to stay as it is.
+#[derive(Debug)]
+struct FileEdits {
+    /// The document, as a path within the collection after the move.
+    source: PathBuf,
+    /// Absolute path of the file before the move.
+    path: PathBuf,
+    /// The content that the edits are based on.
+    content: String,
+    /// What to replace, without overlaps.
+    replacements: Vec<(Range<usize>, String)>,
+}
+
+impl FileEdits {
+    /// Changes the file, which is now at `path`.
+    async fn apply(mut self, path: &Path) -> Result<(), AccessLibraryError> {
+        if fs::read_to_string(path).await? != self.content {
+            return Err(AccessLibraryError::TextConflict(path.to_path_buf()));
+        }
+        // From back to front, so that the other ranges stay valid
+        self.replacements
+            .sort_by_key(|(range, _)| Reverse(range.start));
+        for (range, new) in self.replacements {
+            self.content.replace_range(range, &new);
+        }
+        fs::write(path, self.content).await?;
+        Ok(())
+    }
+}
+
+impl Document {
+    /// Finds out what [`Self::move_to`] with the same `path` would do to the links in the collection.
+    /// This changes nothing.
+    ///
+    /// Only Markdown text and metadata are searched. Like [`Self::backlinks`], this reads all
+    /// documents of the collection without checking which permissions they require.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the document cannot be moved to `path`.
+    pub async fn link_changes(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<LinkChanges, AccessLibraryError> {
+        let plan = self.plan_move(path.as_ref()).await?;
+        self.link_changes_of(&plan).await
+    }
+
+    /// Moves the document like [`Self::move_to`], and updates links so that they lead to the same
+    /// files as before. Only their targets are changed.
+    ///
+    /// Also returns the documents whose links could not be updated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the document was not moved. In that case, no links are changed either. This
+    /// happens if the document has unsaved changes and also links to update.
+    pub async fn move_and_update_links(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<(LinkChanges, Vec<(PathBuf, AccessLibraryError)>), AccessLibraryError> {
+        let plan = self.plan_move(path.as_ref()).await?;
+        let mut changes = self.link_changes_of(&plan).await?;
+        if changes.own_edits.is_some() && self.has_unsaved_changes() {
+            return Err(AccessLibraryError::UnsavedChanges(
+                self.absolute_path.clone(),
+            ));
+        }
+        self.carry_out(plan).await?;
+
+        let mut failed = Vec::new();
+        if let Some(edits) = changes.own_edits.take()
+            && let Some(path) = self.markdown_file()
+        {
+            let source = edits.source.clone();
+            if let Err(e) = edits.apply(path).await {
+                failed.push((source, e));
+            }
+            // Load it again on next use
+            self.text = Default::default();
+        }
+        for edits in changes.edits.drain(..) {
+            let source = edits.source.clone();
+            let path = edits.path.clone();
+            if let Err(e) = edits.apply(&path).await {
+                failed.push((source, e));
+            }
+        }
+        Ok((changes, failed))
+    }
+
+    async fn link_changes_of(&self, plan: &MovePlan) -> Result<LinkChanges, AccessLibraryError> {
+        let root = self.collection.path();
+        let before = FileIndex::read(root).await?;
+        let relinker = Relinker {
+            root,
+            after: before.after(&plan.moves),
+            before,
+            moves: &plan.moves,
+        };
+        let mut changes = LinkChanges::default();
+
+        changes.own_edits = relinker.search(self, &plan.new_path, &mut changes).await?;
+        let mut documents = self.collection.root().read_recursive().await?;
+        while let Some(other) = documents.next_entry().await? {
+            if other.absolute_path == self.absolute_path {
+                continue;
+            }
+            match relinker
+                .search(&other, &other.absolute_path, &mut changes)
+                .await
+            {
+                Ok(edits) => changes.edits.extend(edits),
+                Err(_) => changes.unreadable.push(other.path().to_path_buf()),
+            }
+        }
+        let skipped = documents.skipped().iter();
+        changes
+            .unreadable
+            .extend(skipped.map(|path| path.strip_prefix(root).unwrap_or(path).to_path_buf()));
+
+        changes.updates.sort_by(|a, b| a.source.cmp(&b.source));
+        changes.manual.sort_by(|a, b| a.source.cmp(&b.source));
+        changes.unreadable.sort();
+        Ok(changes)
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        // Changing anything requires loading the text first
+        self.text.get().is_some_and(|text| {
+            let export = text.current.export(&mut self.metadata.doc_parts.clone());
+            HashValue::from(&export.unwrap_or_default()) != text.saved.text
+                || self.metadata != text.saved.metadata
+        })
+    }
+
+    /// Links in metadata fields that are not ours.
+    fn metadata_links(&self) -> Vec<Link> {
+        fn visit(value: &Value, links: &mut Vec<Link>) {
+            match value {
+                Value::String(text) => links.extend(text.to_markdown(WITH_MILESTONES).links()),
+                Value::Sequence(values) => values.iter().for_each(|v| visit(v, links)),
+                Value::Mapping(fields) => fields.values().for_each(|v| visit(v, links)),
+                Value::Tagged(tagged) => visit(&tagged.value, links),
+                Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            }
+        }
+        let mut links = Vec::new();
+        let fields = self.metadata.other_fields.values();
+        fields.for_each(|value| visit(value, &mut links));
+        links
+    }
+}
+
+struct Relinker<'a> {
+    root: &'a Path,
+    before: FileIndex,
+    after: FileIndex,
+    moves: &'a [(PathBuf, PathBuf)],
+}
+
+enum Outcome {
+    Unchanged,
+    Update(String),
+    Manual(ManualLinkReason),
+}
+
+impl Relinker<'_> {
+    /// Adds the links in `document`, which will be at `new_path`, to `changes`. Returns the edits
+    /// needed to update its text. If this fails, `changes` stays as it is.
+    async fn search(
+        &self,
+        document: &Document,
+        new_path: &Path,
+        changes: &mut LinkChanges,
+    ) -> Result<Option<FileEdits>, AccessLibraryError> {
+        let old_path = &document.absolute_path;
+        let source = new_path.strip_prefix(self.root).unwrap_or(new_path);
+        let content = match document.markdown_file() {
+            Some(path) => fs::read_to_string(path).await?,
+            None => String::new(),
+        };
+        let text = front_matter::split(&content).1;
+        let text_start = content.len() - text.len();
+        let mut replacements = Vec::new();
+        let mut seen = HashSet::new();
+
+        for (link, range) in text.to_markdown(WITH_MILESTONES).links_with_ranges() {
+            // Several links can share one definition, as in `[a][x] [b][x]`
+            if let Some(range) = &range
+                && !seen.insert(range.start)
+            {
+                continue;
+            }
+            let before = range.as_ref().map(|range| &text[..range.start]);
+            let in_angle_brackets = before.is_some_and(|before| before.ends_with('<'));
+            let outcome = self.check(&link, in_angle_brackets, old_path, new_path);
+            let reason = match (outcome, range) {
+                (Outcome::Unchanged, _) => continue,
+                (Outcome::Update(new_target), Some(range)) => {
+                    changes.updates.push(LinkUpdate {
+                        source: source.to_path_buf(),
+                        old_target: link.target.clone(),
+                        new_target: new_target.clone(),
+                    });
+                    let range = text_start + range.start..text_start + range.end;
+                    replacements.push((range, new_target));
+                    continue;
+                }
+                (Outcome::Update(_), None) => ManualLinkReason::Unsupported,
+                (Outcome::Manual(reason), _) => reason,
+            };
+            changes.manual.push(ManualLink {
+                source: source.to_path_buf(),
+                target: link.target.clone(),
+                reason,
+            });
+        }
+        for link in document.metadata_links() {
+            let reason = match self.check(&link, false, old_path, new_path) {
+                Outcome::Unchanged => continue,
+                Outcome::Update(_) => ManualLinkReason::InMetadata,
+                Outcome::Manual(reason) => reason,
+            };
+            changes.manual.push(ManualLink {
+                source: source.to_path_buf(),
+                target: link.target,
+                reason,
+            });
+        }
+        Ok(document
+            .markdown_file()
+            .filter(|_| !replacements.is_empty())
+            .map(|path| FileEdits {
+                source: source.to_path_buf(),
+                path: path.to_path_buf(),
+                content: content.clone(),
+                replacements,
+            }))
+    }
+
+    /// Checks `link` in the document that is moved from `old_source` to `new_source`, which are the
+    /// same for all documents but one.
+    fn check(
+        &self,
+        link: &Link,
+        in_angle_brackets: bool,
+        old_source: &Path,
+        new_source: &Path,
+    ) -> Outcome {
+        let mut find: fn(&FileIndex, &Path, &Link, &Path) -> Vec<PathBuf> = FileIndex::find;
+        let mut old_files = find(&self.before, self.root, link, old_source);
+        if old_files.is_empty() && cfg!(any(windows, target_os = "macos")) {
+            find = FileIndex::find_ignoring_case;
+            old_files = find(&self.before, self.root, link, old_source);
+        }
+        let expected: HashSet<_> = old_files.iter().map(|path| self.new_path(path)).collect();
+        let leads_to_expected = |target: &str| {
+            let link = Link {
+                target: target.to_string(),
+                is_wiki: link.is_wiki,
+            };
+            let files = find(&self.after, self.root, &link, new_source);
+            files.into_iter().collect::<HashSet<_>>() == expected
+        };
+        // This includes links that lead to a new file by chance, but were broken before
+        if expected.is_empty() || leads_to_expected(&link.target) {
+            return Outcome::Unchanged;
+        }
+        let [old_file] = &old_files[..] else {
+            return Outcome::Manual(ManualLinkReason::Ambiguous);
+        };
+        let new_file = self.new_path(old_file);
+        let candidates = if link.is_wiki {
+            self.wiki_targets(&link.target, old_file, &new_file, new_source)
+        } else {
+            self.markdown_targets(
+                &link.target,
+                in_angle_brackets,
+                old_file,
+                &new_file,
+                new_source,
+            )
+        };
+        match candidates.into_iter().find(|t| leads_to_expected(t)) {
+            Some(target) => Outcome::Update(target),
+            None => Outcome::Manual(ManualLinkReason::Unsupported),
+        }
+    }
+
+    fn new_path(&self, path: &Path) -> PathBuf {
+        new_path(self.moves, path)
+    }
+
+    /// The names in the path of `file` within the collection. `None` if it is outside, or if a name is
+    /// not valid Unicode.
+    fn names_from_root<'a>(&self, file: &'a Path) -> Option<Vec<&'a str>> {
+        let path = file.strip_prefix(self.root).ok()?;
+        path.components().map(|c| c.as_os_str().to_str()).collect()
+    }
+
+    /// Ways to write a wiki link to `new_file`, in the style of `old_target` as far as possible, with
+    /// the best one first.
+    fn wiki_targets(
+        &self,
+        old_target: &str,
+        old_file: &Path,
+        new_file: &Path,
+        new_source: &Path,
+    ) -> Vec<String> {
+        let (old_path, heading) = split_heading(old_target);
+        let trimmed = old_path.trim();
+        let (Some(old_names), Some(new_names)) = (
+            self.names_from_root(old_file),
+            self.names_from_root(new_file),
+        ) else {
+            return Vec::new();
+        };
+
+        let paths: Vec<String> = if trimmed.starts_with("./") || trimmed.starts_with("../") {
+            let path = relative_path(new_source, new_file);
+            path.map(|path| with_dot(&path)).into_iter().collect()
+        } else if trimmed.starts_with('/') {
+            vec![format!("/{}", new_names.join("/"))]
+        } else {
+            let count = trimmed.split('/').count();
+            let is_full_path = count > 1 && count == old_names.len();
+            let shortest = if is_full_path { new_names.len() } else { count };
+            (shortest.min(new_names.len())..=new_names.len())
+                .map(|count| new_names[new_names.len() - count..].join("/"))
+                .collect()
+        };
+        let omits_extension = omits_extension(trimmed, old_file);
+        with_extension_variants(paths, omits_extension)
+            .into_iter()
+            // These would end the link
+            .filter(|path| !path.contains(['[', ']', '|']))
+            .map(|path| old_path.replacen(trimmed, &path, 1) + heading)
+            .collect()
+    }
+
+    /// Like [`Self::wiki_targets`], for Markdown links.
+    fn markdown_targets(
+        &self,
+        old_target: &str,
+        in_angle_brackets: bool,
+        old_file: &Path,
+        new_file: &Path,
+        new_source: &Path,
+    ) -> Vec<String> {
+        let (old_path, heading) = split_heading(old_target);
+        let path = if old_path.starts_with('/') {
+            let names = self.names_from_root(new_file);
+            names.map(|names| format!("/{}", names.join("/")))
+        } else {
+            let path = relative_path(new_source, new_file);
+            path.map(|path| match old_path.starts_with("./") {
+                true => with_dot(&path),
+                false => path,
+            })
+        };
+        let decoded = percent_encoding::percent_decode_str(old_path).decode_utf8_lossy();
+        let slash = if old_path.ends_with('/') { "/" } else { "" };
+        let omits_extension = omits_extension(decoded.trim_end_matches('/'), old_file);
+        with_extension_variants(path.into_iter().collect(), omits_extension)
+            .into_iter()
+            .map(|path| encode(&path, in_angle_brackets) + slash + heading)
+            .collect()
+    }
+}
+
+/// Where `path` will be after `moves`, which can include one of its parent directories.
+fn new_path(moves: &[(PathBuf, PathBuf)], path: &Path) -> PathBuf {
+    let moved = moves.iter().find_map(|(from, to)| {
+        let rest = path.strip_prefix(from).ok()?;
+        // Joining an empty path would add a separator
+        Some(match rest.as_os_str().is_empty() {
+            true => to.clone(),
+            false => to.join(rest),
+        })
+    });
+    moved.unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Splits off the heading, including `#`.
+fn split_heading(target: &str) -> (&str, &str) {
+    target.split_at(target.find('#').unwrap_or(target.len()))
+}
+
+/// Whether `target`, which leads to `file`, leaves out the extension `.md`.
+fn omits_extension(target: &str, file: &Path) -> bool {
+    let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let target = Path::new(target);
+    // Targets such as `..` have no name
+    target.file_name().is_some() && name(target) != name(file)
+}
+
+/// If the extension should be omitted, this adds variants without it, which come first.
+fn with_extension_variants(paths: Vec<String>, omit: bool) -> Vec<String> {
+    let mut variants = Vec::new();
+    if omit {
+        let short = paths.iter().filter_map(|path| path.strip_suffix(".md"));
+        variants.extend(short.map(str::to_string));
+    }
+    variants.extend(paths);
+    variants
+}
+
+/// The path of `file` relative to the folder of `source`, with `/` as the separator.
+fn relative_path(source: &Path, file: &Path) -> Option<String> {
+    let folder: Vec<Component> = source.parent()?.components().collect();
+    let file: Vec<Component> = file.components().collect();
+    let common = folder.iter().zip(&file).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return None;
+    }
+    let mut names = vec![".."; folder.len() - common];
+    for component in &file[common..] {
+        names.push(component.as_os_str().to_str()?);
+    }
+    if names.is_empty() {
+        names.push(".");
+    }
+    Some(names.join("/"))
+}
+
+fn with_dot(path: &str) -> String {
+    match path.starts_with("../") {
+        true => path.to_string(),
+        false => format!("./{path}"),
+    }
+}
+
+/// Encodes what would not be taken as part of the path in a Markdown link. Other characters are left
+/// readable.
+fn encode(path: &str, in_angle_brackets: bool) -> String {
+    let mut encoded = String::new();
+    for c in path.chars() {
+        let needs_encoding = match c {
+            '%' | '#' | '?' | '<' | '>' | '\\' | '&' | '|' | ':' => true,
+            ' ' | '(' | ')' => !in_angle_brackets,
+            c => c.is_ascii_control(),
+        };
+        if needs_encoding {
+            encoded.push_str(&format!("%{:02X}", u32::from(c)));
+        } else {
+            encoded.push(c);
+        }
+    }
+    encoded
+}
+
+/// The files of a collection, for finding out where links lead. All paths are absolute.
+struct FileIndex {
+    files: HashSet<PathBuf>,
+    folders: HashSet<PathBuf>,
+    /// The same files by their name in lowercase.
+    by_name: HashMap<String, Vec<PathBuf>>,
+}
+
+impl FileIndex {
+    async fn read(root: &Path) -> Result<Self, std::io::Error> {
+        let mut files = HashSet::new();
+        let mut folders = HashSet::new();
+        let mut unread = vec![root.to_path_buf()];
+        while let Some(folder) = unread.pop() {
+            let mut entries = fs::read_dir(&folder).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.file_name() == COLLECTION_CONFIG_DIR {
+                    continue;
+                }
+                if entry.file_type().await?.is_dir() {
+                    unread.push(entry.path());
+                } else {
+                    files.insert(entry.path());
+                }
+            }
+            folders.insert(folder);
+        }
+        Ok(Self::new(files, folders))
+    }
+
+    fn new(files: HashSet<PathBuf>, folders: HashSet<PathBuf>) -> Self {
+        let mut by_name: HashMap<_, Vec<_>> = HashMap::new();
+        for file in &files {
+            let name = lowercase(file).pop().unwrap_or_default();
+            by_name.entry(name).or_default().push(file.clone());
+        }
+        Self {
+            files,
+            folders,
+            by_name,
+        }
+    }
+
+    fn after(&self, moves: &[(PathBuf, PathBuf)]) -> Self {
+        let new_paths = |paths: &HashSet<PathBuf>| {
+            let paths = paths.iter();
+            paths.map(|path| new_path(moves, path)).collect()
+        };
+        Self::new(new_paths(&self.files), new_paths(&self.folders))
+    }
+
+    /// The files that `link` can lead to if it is in the document at `source`. There can only be
+    /// several if it is a wiki link.
+    fn find(&self, root: &Path, link: &Link, source: &Path) -> Vec<PathBuf> {
+        if link.is_wiki {
+            return self.find_wiki(root, &link.target, source);
+        }
+        let Some(path) = resolve(root, relative_to(root, source), &link.target) else {
+            return Vec::new();
+        };
+        let exists = |path: &PathBuf| {
+            self.files.contains(path)
+                || self.folders.contains(path)
+                // Files outside of the collection are not in the index
+                || !path.starts_with(root) && path.exists()
+        };
+        let candidates = [path.clone(), with_md(&path)];
+        candidates.into_iter().find(exists).into_iter().collect()
+    }
+
+    /// Like [`Self::find`], but Markdown links may differ from the name of the file in their case.
+    fn find_ignoring_case(&self, root: &Path, link: &Link, source: &Path) -> Vec<PathBuf> {
+        if link.is_wiki {
+            return self.find_wiki(root, &link.target, source);
+        }
+        match resolve(root, relative_to(root, source), &link.target) {
+            Some(path) => self.at(&path),
+            None => Vec::new(),
+        }
+    }
+
+    /// Finds wiki links as described for `[[note]]` and `[[folder/note]]`: an exact path from the
+    /// root of the collection is preferred, and otherwise it can be the last part of any path.
+    fn find_wiki(&self, root: &Path, target: &str, source: &Path) -> Vec<PathBuf> {
+        let target = split_heading(target).0.trim();
+        if target.starts_with("./") || target.starts_with("../") {
+            let path = source.parent().and_then(|folder| join(folder, target));
+            return path.map(|path| self.at(&path)).unwrap_or_default();
+        }
+        let is_absolute = target.starts_with('/');
+        let target = target.trim_start_matches('/');
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let files = self.at(&root.join(target));
+        if is_absolute || !files.is_empty() {
+            return files;
+        }
+        let find_end = |end: &Path| {
+            let end = lowercase(end);
+            self.named(&end)
+                .filter(|file| lowercase(relative_to(root, file)).ends_with(&end))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let files = find_end(Path::new(target));
+        match files.is_empty() {
+            true => find_end(&with_md(Path::new(target))),
+            false => files,
+        }
+    }
+
+    /// The files at `path`, or else at `path` with the extension `.md`, ignoring case.
+    fn at(&self, path: &Path) -> Vec<PathBuf> {
+        let find = |path: &Path| {
+            let path = lowercase(path);
+            self.named(&path)
+                .filter(|file| lowercase(file) == path)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let files = find(path);
+        match files.is_empty() {
+            true => find(&with_md(path)),
+            false => files,
+        }
+    }
+
+    /// The files with the same name as `path`, given by its components in lowercase.
+    fn named(&self, path: &[String]) -> impl Iterator<Item = &PathBuf> {
+        let files = path.last().and_then(|name| self.by_name.get(name));
+        files.into_iter().flatten()
+    }
+}
+
+fn relative_to<'a>(root: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
+fn lowercase(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{
+        Collection, OnTextConflict,
+        fs_test_utils::{TempTree, fs_tree},
+    };
+
+    async fn open_doc(dir: &TempTree<'_>, name: &str) -> Document {
+        let collection = Collection::open(dir.join("")).await.unwrap();
+        collection.document(name).await.unwrap()
+    }
+
+    /// Moves a document and updates all links.
+    async fn move_doc(dir: &TempTree<'_>, from: &str, to: &str) -> LinkChanges {
+        let mut doc = open_doc(dir, from).await;
+        let (changes, failed) = doc.move_and_update_links(to).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        changes
+    }
+
+    async fn read_file(dir: &TempTree<'_>, name: &str) -> String {
+        fs::read_to_string(dir.join(name)).await.unwrap()
+    }
+
+    fn manual(source: &str, target: &str, reason: ManualLinkReason) -> ManualLink {
+        ManualLink {
+            source: source.split('/').collect(),
+            target: target.to_string(),
+            reason,
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_updates_markdown_links_in_their_style() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "index.md" => "[a](note.md) [b](./note.md#heading) [c](/note.md \"title\") [d](note) ![e](note.md)",
+            "folder" => {
+                "index.md" => "[a](../note.md)",
+            },
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "note.md", "new.md").await;
+        assert_eq!(
+            read_file(&dir, "index.md").await,
+            "[a](new.md) [b](./new.md#heading) [c](/new.md \"title\") [d](new) ![e](new.md)"
+        );
+        assert_eq!(read_file(&dir, "folder/index.md").await, "[a](../new.md)");
+    }
+
+    #[tokio::test]
+    async fn rename_updates_wiki_links_in_their_style() {
+        let dir = TempTree::new(fs_tree! {
+            "folder" => {
+                "note.md" => "text",
+                "index.md" => "[[./note]]",
+            },
+            "index.md" => "[[Note]] [[note.md]] [[note#Heading|text]] ![[folder/note]] [[/folder/note]] [[ note ]]",
+            "table.md" => "| a |\n|---|\n| [[note\\|text]] |\n",
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "folder/note.md", "folder/new.md").await;
+        assert_eq!(
+            read_file(&dir, "index.md").await,
+            "[[new]] [[new.md]] [[new#Heading|text]] ![[folder/new]] [[/folder/new]] [[ new ]]"
+        );
+        assert_eq!(read_file(&dir, "folder/index.md").await, "[[./new]]");
+        assert_eq!(
+            read_file(&dir, "table.md").await,
+            "| a |\n|---|\n| [[new\\|text]] |\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_updates_only_links_that_would_break() {
+        let dir = TempTree::new(fs_tree! {
+            "a" => {
+                "note.md" => "text",
+            },
+            "b" => {},
+            "index.md" => "[[note]] [[a/note]] [x](a/note.md) [y](missing.md) [[missing]] [z](https://example.com/a/note.md)",
+        })
+        .await
+        .unwrap();
+        let changes = move_doc(&dir, "a/note.md", "b/note.md").await;
+        assert_eq!(
+            read_file(&dir, "index.md").await,
+            "[[note]] [[b/note]] [x](b/note.md) [y](missing.md) [[missing]] [z](https://example.com/a/note.md)"
+        );
+        assert_eq!(changes.updates.len(), 2);
+        assert_eq!(changes.manual, []);
+    }
+
+    #[tokio::test]
+    async fn move_updates_relative_links_in_the_document() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "[a](other.md) [b](folder/x.md) [c](/other.md) [d](#heading) [e](note.md) [[./other]]",
+            "other.md" => "text",
+            "folder" => {
+                "x.md" => "text",
+            },
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "note.md", "folder/note.md").await;
+        assert_eq!(
+            read_file(&dir, "folder/note.md").await,
+            "[a](../other.md) [b](x.md) [c](/other.md) [d](#heading) [e](note.md) [[../other]]"
+        );
+    }
+
+    #[tokio::test]
+    async fn wiki_links_keep_their_meaning_despite_name_clash() {
+        let dir = TempTree::new(fs_tree! {
+            "a" => {
+                "note.md" => "text",
+            },
+            "b" => {
+                "draft.md" => "text",
+            },
+            "index.md" => "[[note]] [[draft]]",
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "b/draft.md", "b/note.md").await;
+        assert_eq!(read_file(&dir, "index.md").await, "[[a/note]] [[b/note]]");
+    }
+
+    #[tokio::test]
+    async fn wiki_link_prefers_exact_path_from_the_root() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "folder" => {
+                "note.md" => "text",
+                "index.md" => "[[note]] [[folder/note]]",
+            },
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "note.md", "new.md").await;
+        assert_eq!(
+            read_file(&dir, "folder/index.md").await,
+            "[[new]] [[folder/note]]"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_wiki_links_are_left_alone() {
+        let dir = TempTree::new(fs_tree! {
+            "a" => {
+                "note.md" => "text",
+            },
+            "b" => {
+                "note.md" => "text",
+            },
+            "index.md" => "[[note]]",
+        })
+        .await
+        .unwrap();
+        let changes = move_doc(&dir, "a/note.md", "a/new.md").await;
+        assert_eq!(read_file(&dir, "index.md").await, "[[note]]");
+        assert_eq!(
+            changes.manual,
+            [manual("index.md", "note", ManualLinkReason::Ambiguous)]
+        );
+    }
+
+    #[tokio::test]
+    async fn links_to_source_sidecar_and_attachments_are_updated() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.pdf" => "%PDF",
+            "scan.md" => "---\nsidecar_for: pdf\ntext: sidecar\nattachments: scan_files\n---\n![](scan_files/a.png) [x](index.md)",
+            "scan_files" => {
+                "a.png" => "a",
+            },
+            "index.md" => "[a](scan.pdf) [b](scan.md) [[scan]] ![](scan_files/a.png) ![[a.png]]",
+            "folder" => {},
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "scan.pdf", "folder/new.pdf").await;
+        assert_eq!(
+            read_file(&dir, "index.md").await,
+            "[a](folder/new.pdf) [b](folder/new.md) [[new]] ![](folder/scan_files/a.png) ![[a.png]]"
+        );
+        assert_eq!(
+            read_file(&dir, "folder/new.md").await,
+            "---\nsidecar_for: pdf\ntext: sidecar\nattachments: scan_files\n---\n![](scan_files/a.png) [x](../index.md)"
+        );
+    }
+
+    #[tokio::test]
+    async fn special_characters_are_encoded_where_needed() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "index.md" => "[a](note.md) [b](<note.md>) [[note]]",
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "note.md", "50% (für mich).md").await;
+        assert_eq!(
+            read_file(&dir, "index.md").await,
+            "[a](50%25%20%28für%20mich%29.md) [b](<50%25 (für mich).md>) [[50% (für mich)]]"
+        );
+        // The new links must be understood as well
+        move_doc(&dir, "50% (für mich).md", "note.md").await;
+        assert_eq!(
+            read_file(&dir, "index.md").await,
+            "[a](note.md) [b](<note.md>) [[note]]"
+        );
+    }
+
+    #[tokio::test]
+    async fn links_that_cannot_be_written_are_left_alone() {
+        let dir = TempTree::new(fs_tree! {
+            "my_note.md" => "text",
+            "escaped.md" => "[x](my\\_note.md)",
+            "wiki.md" => "[[my_note]]",
+        })
+        .await
+        .unwrap();
+        // `#` in a wiki link starts the heading
+        let changes = move_doc(&dir, "my_note.md", "c#.md").await;
+        assert_eq!(read_file(&dir, "escaped.md").await, "[x](my\\_note.md)");
+        assert_eq!(read_file(&dir, "wiki.md").await, "[[my_note]]");
+        assert_eq!(
+            changes.manual,
+            [
+                manual("escaped.md", "my_note.md", ManualLinkReason::Unsupported),
+                manual("wiki.md", "my_note", ManualLinkReason::Unsupported),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn everything_but_the_targets_stays_as_it_is() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "index.md" => "---\r\n# comment\r\nup:   'x'\r\n---\r\n\r\n* [note.md][n]  \r\n+ [n], `[[note]]`\r\n\r\n```\r\n[[note]]\r\n```\r\n[n]:  note.md\r\n",
+        })
+        .await
+        .unwrap();
+        let changes = move_doc(&dir, "note.md", "new.md").await;
+        assert_eq!(
+            read_file(&dir, "index.md").await,
+            "---\r\n# comment\r\nup:   'x'\r\n---\r\n\r\n* [note.md][n]  \r\n+ [n], `[[note]]`\r\n\r\n```\r\n[[note]]\r\n```\r\n[n]:  new.md\r\n"
+        );
+        assert_eq!(changes.updates.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn links_before_and_after_part_markers_are_updated() {
+        const NOTE: &str = "---\ndoc_parts: part\n---\n[a](note.md)\n<milestone unit=\"part\" n=\"1\"/>\n[b](note.md) [c](note.md)\n<milestone unit=\"part\" n=\"2\"/>\n[d](note.md)\n";
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "index.md" => NOTE,
+        })
+        .await
+        .unwrap();
+        assert!(
+            open_doc(&dir, "index.md")
+                .await
+                .text()
+                .await
+                .unwrap()
+                .parts()
+                .len()
+                > 1
+        );
+        move_doc(&dir, "note.md", "new.md").await;
+        assert_eq!(
+            read_file(&dir, "index.md").await,
+            NOTE.replace("note.md", "new.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn moved_document_can_be_used_after_updating_its_links() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "[x](other.md)",
+            "other.md" => "text",
+            "folder" => {},
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        doc.text().await.unwrap();
+        doc.move_and_update_links("folder/note.md").await.unwrap();
+
+        let mut text = doc.text_mut().await.unwrap();
+        let mut parts = text.parts_mut();
+        parts.next().unwrap().content_mut().push_str(" more");
+        drop(parts);
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(
+            read_file(&dir, "folder/note.md").await,
+            "[x](../other.md) more"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsaved_changes_prevent_updating_links_in_the_document() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "[x](other.md)",
+            "other.md" => "text",
+            "folder" => {},
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        let mut text = doc.text_mut().await.unwrap();
+        let mut parts = text.parts_mut();
+        parts.next().unwrap().content_mut().push_str(" more");
+        drop(parts);
+
+        let result = doc.move_and_update_links("folder/note.md").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::UnsavedChanges(_))),
+            "{result:?}"
+        );
+        assert_eq!(read_file(&dir, "note.md").await, "[x](other.md)");
+    }
+
+    #[tokio::test]
+    async fn links_in_metadata_are_only_listed() {
+        const NOTE: &str =
+            "---\nup: \"[[note]]\"\nrelated:\n- \"[x](note.md)\"\n- note.md\n---\ntext";
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "index.md" => NOTE,
+        })
+        .await
+        .unwrap();
+        let changes = move_doc(&dir, "note.md", "new.md").await;
+        assert_eq!(read_file(&dir, "index.md").await, NOTE);
+        assert_eq!(
+            changes.manual,
+            [
+                manual("index.md", "note", ManualLinkReason::InMetadata),
+                manual("index.md", "note.md", ManualLinkReason::InMetadata),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_markdown_is_updated() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "script.txt" => "if [[note]]",
+        })
+        .await
+        .unwrap();
+        let changes = move_doc(&dir, "note.md", "new.md").await;
+        assert_eq!(read_file(&dir, "script.txt").await, "if [[note]]");
+        assert_eq!(changes.updates, []);
+    }
+
+    #[tokio::test]
+    async fn link_changes_only_lists_them() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "[x](index.md)",
+            "index.md" => "[x](note.md)",
+            "bad.md" => b"\xff [x](note.md)",
+            "folder" => {},
+        })
+        .await
+        .unwrap();
+        let doc = open_doc(&dir, "note.md").await;
+        let changes = doc.link_changes("folder/note.md").await.unwrap();
+        let update = |source: &str, old: &str, new: &str| LinkUpdate {
+            source: source.split('/').collect(),
+            old_target: old.to_string(),
+            new_target: new.to_string(),
+        };
+        assert_eq!(
+            changes.updates,
+            [
+                update("folder/note.md", "index.md", "../index.md"),
+                update("index.md", "note.md", "folder/note.md"),
+            ]
+        );
+        assert_eq!(changes.unreadable, [Path::new("bad.md")]);
+        assert_eq!(read_file(&dir, "note.md").await, "[x](index.md)");
+        assert_eq!(read_file(&dir, "index.md").await, "[x](note.md)");
+    }
+
+    #[tokio::test]
+    async fn no_links_are_changed_if_the_move_fails() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "taken.md" => "text",
+            "index.md" => "[x](note.md)",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        let result = doc.move_and_update_links("taken.md").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::FileAlreadyExists(_))),
+            "{result:?}"
+        );
+        assert_eq!(read_file(&dir, "index.md").await, "[x](note.md)");
+    }
+
+    #[tokio::test]
+    async fn failed_update_does_not_stop_the_others() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "a.md" => "[x](note.md)",
+            "b.md" => "[x](note.md)",
+        })
+        .await
+        .unwrap();
+        let path = dir.join("a.md");
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+
+        let mut doc = open_doc(&dir, "note.md").await;
+        let (_, failed) = doc.move_and_update_links("new.md").await.unwrap();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        let failed: Vec<_> = failed.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(failed, [Path::new("a.md")]);
+        assert_eq!(read_file(&dir, "a.md").await, "[x](note.md)");
+        assert_eq!(read_file(&dir, "b.md").await, "[x](new.md)");
+        assert!(dir.join("new.md").exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn changing_the_case_updates_links() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "index.md" => "[x](note.md) [[note]]",
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "note.md", "Note.md").await;
+        // Wiki links ignore the case anyway
+        assert_eq!(read_file(&dir, "index.md").await, "[x](Note.md) [[note]]");
+    }
+
+    #[tokio::test]
+    async fn move_updates_links_to_files_outside_of_the_collection() {
+        let dir = TempTree::new(fs_tree! {
+            "outside.md" => "text",
+            "collection" => {
+                COLLECTION_CONFIG_DIR => {},
+                "note.md" => "[x](../outside.md)",
+                "folder" => {},
+            },
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("collection")).await.unwrap();
+        let mut doc = collection.document("note.md").await.unwrap();
+        doc.move_and_update_links("folder/note.md").await.unwrap();
+        assert_eq!(
+            read_file(&dir, "collection/folder/note.md").await,
+            "[x](../../outside.md)"
+        );
+    }
+}

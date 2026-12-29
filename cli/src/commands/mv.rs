@@ -4,9 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use markhor_core::{
-    library::{AccessLibraryError, Backlinks, Document, Folder},
-    markdown::Link,
+use markhor_core::library::{
+    AccessLibraryError, Folder, LinkChanges, LinkUpdate, ManualLinkReason,
 };
 
 /// Move or rename a document, along with its metadata and attachments.
@@ -17,6 +16,10 @@ pub struct MoveArgs {
 
     /// The new path, or an existing folder to move the document into.
     to: PathBuf,
+
+    /// Update links that would no longer lead to the same file. This edits other documents, too.
+    #[arg(long)]
+    update_links: bool,
 }
 
 pub async fn run(args: MoveArgs) -> Result<()> {
@@ -33,104 +36,96 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         .document(name)
         .await
         .with_context(|| format!("cannot open {}", from.display()))?;
-    let links = WorkingLinks::find(&doc)
-        .await
-        .with_context(|| format!("cannot search for links to {}", from.display()))?;
-    doc.move_to(&to)
-        .await
-        .with_context(|| format!("cannot move {}", from.display()))?;
-    // The document has been moved, so failing now would be misleading
-    match links.broken_by_move(&doc).await {
-        Ok(broken) => eprint!("{}", describe(&broken)),
-        Err(e) => eprintln!("note: could not check which links still work: {e}"),
-    }
+    let cannot_move = || format!("cannot move {}", from.display());
+    let notes = if args.update_links {
+        let (changes, failed) = doc
+            .move_and_update_links(&to)
+            .await
+            .with_context(cannot_move)?;
+        describe_updated(&changes, &failed)
+    } else {
+        let changes = doc.link_changes(&to).await.with_context(cannot_move)?;
+        doc.move_to(&to).await.with_context(cannot_move)?;
+        describe_not_updated(&changes)
+    };
+    eprint!("{notes}");
     println!("{}", doc.path().display());
     Ok(())
 }
 
-/// Links that worked before a document was moved, but no longer do.
-#[derive(Debug, Default)]
-struct BrokenLinks {
-    /// Other documents that link to the old location.
-    incoming: Vec<PathBuf>,
-    /// Targets of links in the moved document.
-    outgoing: Vec<String>,
-    /// Documents that could not be searched.
-    unreadable: Vec<PathBuf>,
-}
-
-/// The state of links before a document is moved.
-struct WorkingLinks {
-    backlinks: Backlinks,
-    already_broken: Vec<Link>,
-}
-
-impl WorkingLinks {
-    async fn find(doc: &Document) -> Result<Self, AccessLibraryError> {
-        Ok(Self {
-            backlinks: doc.backlinks().await?,
-            already_broken: doc.broken_links().await?,
-        })
-    }
-
-    /// `doc` is the same document after the move.
-    async fn broken_by_move(self, doc: &Document) -> Result<BrokenLinks, AccessLibraryError> {
-        let mut incoming = Vec::new();
-        for backlink in self.backlinks.links {
-            if !doc.is_target_of(&backlink).await? {
-                incoming.push(backlink.source);
-            }
-        }
-        incoming.dedup();
-        let mut outgoing = Vec::new();
-        for link in doc.broken_links().await? {
-            if !self.already_broken.contains(&link) && !outgoing.contains(&link.target) {
-                outgoing.push(link.target);
-            }
-        }
-        Ok(BrokenLinks {
-            incoming,
-            outgoing,
-            unreadable: self.backlinks.unreadable,
-        })
-    }
-}
-
 /// Describes what the user may want to fix. Empty if there is nothing.
-fn describe(broken: &BrokenLinks) -> String {
-    let mut output = String::new();
-    let mut list = |heading: &str, items: Vec<String>| {
-        if !items.is_empty() {
-            output.push_str(&format!("note: {heading}\n"));
-            for item in items {
-                output.push_str(&format!("  {item}\n"));
-            }
-        }
-    };
-    let display = |paths: &[PathBuf]| paths.iter().map(|p| p.display().to_string()).collect();
+fn describe_not_updated(changes: &LinkChanges) -> String {
+    let updates = changes.updates.iter().map(describe_update);
     list(
-        "these documents still link to the old location:",
-        display(&broken.incoming),
-    );
-    list(
-        "these links in the moved document no longer work:",
-        broken.outgoing.clone(),
-    );
-    list(
-        "these documents could not be searched for links:",
-        display(&broken.unreadable),
-    );
-    output
+        "these links no longer lead to the same file (--update-links would have updated them):",
+        updates,
+    ) + &describe_remaining(changes)
+}
+
+/// Describes what has been changed and what is left to do.
+fn describe_updated(changes: &LinkChanges, failed: &[(PathBuf, AccessLibraryError)]) -> String {
+    let has_failed = |source: &PathBuf| failed.iter().any(|(path, _)| path == source);
+    let (failed_updates, updates): (Vec<_>, Vec<_>) =
+        changes.updates.iter().partition(|u| has_failed(&u.source));
+    let errors = failed.iter();
+    list("updated links:", updates.into_iter().map(describe_update))
+        + &list(
+            "these documents could not be changed:",
+            errors.map(|(path, e)| format!("{}: {e}", path.display())),
+        )
+        + &list(
+            "so these links still have to be updated:",
+            failed_updates.into_iter().map(describe_update),
+        )
+        + &describe_remaining(changes)
+}
+
+fn describe_remaining(changes: &LinkChanges) -> String {
+    let manual = changes.manual.iter().map(|link| {
+        let reason = match link.reason {
+            ManualLinkReason::Ambiguous => "several files have this name",
+            ManualLinkReason::InMetadata => "in the metadata",
+            ManualLinkReason::Unsupported => "cannot be updated automatically",
+        };
+        format!("{}: {} ({reason})", link.source.display(), link.target)
+    });
+    let unreadable = changes.unreadable.iter();
+    list("check these links by hand:", manual)
+        + &list(
+            "these documents could not be searched for links:",
+            unreadable.map(|path| path.display().to_string()),
+        )
+}
+
+fn describe_update(update: &LinkUpdate) -> String {
+    let LinkUpdate {
+        source,
+        old_target,
+        new_target,
+    } = update;
+    format!("{}: {old_target} -> {new_target}", source.display())
+}
+
+/// Empty if there are no items.
+fn list(heading: &str, items: impl Iterator<Item = String>) -> String {
+    let items: String = items.map(|item| format!("  {item}\n")).collect();
+    match items.is_empty() {
+        true => items,
+        false => format!("note: {heading}\n{items}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     async fn run_move(from: PathBuf, to: PathBuf) -> Result<()> {
-        run(MoveArgs { from, to }).await
+        run(MoveArgs {
+            from,
+            to,
+            update_links: false,
+        })
+        .await
     }
 
     #[tokio::test]
@@ -153,24 +148,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_only_links_broken_by_the_move() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("folder")).unwrap();
-        for (name, text) in [
-            ("a.md", "[x](b.md) [y](b.md) [z](missing.md) [r](/b.md)"),
-            ("b.md", "[x](a.md) [y](a.md)"),
-            ("c.md", "[[a]]"),
-        ] {
-            std::fs::write(dir.path().join(name), text).unwrap();
-        }
-        let folder = Folder::open(dir.path()).await.unwrap();
-        let mut doc = folder.document("a.md").await.unwrap();
+    async fn links_are_only_updated_on_request() {
+        for update_links in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |name: &str| dir.path().join(name);
+            std::fs::write(path("note.md"), "text").unwrap();
+            std::fs::write(path("index.md"), "[x](note.md)").unwrap();
 
-        let links = WorkingLinks::find(&doc).await.unwrap();
-        doc.move_to("folder/a.md").await.unwrap();
-        let broken = links.broken_by_move(&doc).await.unwrap();
-        assert_eq!(broken.incoming, [Path::new("b.md")]);
-        assert_eq!(broken.outgoing, ["b.md"]);
+            run(MoveArgs {
+                from: path("note.md"),
+                to: path("new.md"),
+                update_links,
+            })
+            .await
+            .unwrap();
+            let expected = match update_links {
+                true => "[x](new.md)",
+                false => "[x](note.md)",
+            };
+            let text = std::fs::read_to_string(path("index.md")).unwrap();
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn failed_updates_are_not_reported_as_done() {
+        let update = |source: &str| LinkUpdate {
+            source: source.into(),
+            old_target: "old.md".to_string(),
+            new_target: "new.md".to_string(),
+        };
+        let mut changes = LinkChanges::default();
+        changes.updates = vec![update("a.md"), update("b.md")];
+        let error = AccessLibraryError::TextConflict("a.md".into());
+        let notes = describe_updated(&changes, &[("a.md".into(), error)]);
+        assert_eq!(
+            notes,
+            "note: updated links:\n  b.md: old.md -> new.md\n\
+            note: these documents could not be changed:\n  \
+              a.md: Text in a.md was changed by someone else since the document was loaded\n\
+            note: so these links still have to be updated:\n  a.md: old.md -> new.md\n"
+        );
     }
 
     #[tokio::test]

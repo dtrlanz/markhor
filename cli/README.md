@@ -29,7 +29,7 @@ cargo run -p markhor_cli -- chat --folder notes
 cargo run -p markhor_cli -- import scan.pdf
 cargo run -p markhor_cli -- import https://example.com/report.pdf --folder notes
 cargo run -p markhor_cli -- import scan.pdf --pages 0,1 --no-images
-cargo run -p markhor_cli -- move scan.pdf reports/2024.pdf
+cargo run -p markhor_cli -- move scan.pdf reports/2024.pdf --update-links
 ```
 
 ### `init`
@@ -96,9 +96,19 @@ the document, or an existing folder to move it into.
   attachments directory keeps its name, so links to the images stay valid.
 - Nothing is ever overwritten. If a name is taken, nothing is moved.
 - The file extension cannot be changed.
-- Links are not updated. Documents that still link to the old location are listed, and
-  so are relative links in the moved document that no longer work. This covers Markdown
-  and wiki links, but not HTML.
+- Links that no longer lead to the same file are listed. This includes relative links in
+  the moved document, and wiki links like `[[note]]` if there are now several documents
+  with that name.
+
+With `--update-links`, these links are updated in all documents of the collection. Only
+their targets are changed.
+
+- Markdown and wiki links are covered, but not HTML. Links in the metadata are only
+  listed.
+- A wiki link means the file with exactly that path from the root of the collection, or
+  else the only file whose path ends that way. If there are several, the link is listed,
+  but left alone.
+- If a document cannot be changed, it is listed, and the others are still updated.
 
 A folder that is not in a collection counts as a collection of its own, so documents can
 only be moved to folders inside it. Use `init` in a parent folder to change that.
