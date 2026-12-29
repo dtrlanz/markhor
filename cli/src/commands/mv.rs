@@ -1,10 +1,13 @@
 //! Moves or renames a document within its collection.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use markhor_core::library::{AccessLibraryError, Document, Folder};
+use markhor_core::{
+    library::{AccessLibraryError, Backlinks, Document, Folder},
+    markdown::Link,
+};
 
 /// Move or rename a document, along with its metadata and attachments.
 #[derive(Args)]
@@ -30,10 +33,17 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         .document(name)
         .await
         .with_context(|| format!("cannot open {}", from.display()))?;
-    let broken = move_doc(&mut doc, &to)
+    let links = WorkingLinks::find(&doc)
+        .await
+        .with_context(|| format!("cannot search for links to {}", from.display()))?;
+    doc.move_to(&to)
         .await
         .with_context(|| format!("cannot move {}", from.display()))?;
-    eprint!("{}", describe(&broken));
+    // The document has been moved, so failing now would be misleading
+    match links.broken_by_move(&doc).await {
+        Ok(broken) => eprint!("{}", describe(&broken)),
+        Err(e) => eprintln!("note: could not check which links still work: {e}"),
+    }
     println!("{}", doc.path().display());
     Ok(())
 }
@@ -49,29 +59,41 @@ struct BrokenLinks {
     unreadable: Vec<PathBuf>,
 }
 
-async fn move_doc(doc: &mut Document, to: &Path) -> Result<BrokenLinks, AccessLibraryError> {
-    let backlinks = doc.backlinks().await?;
-    let broken_before = doc.broken_links().await?;
-    doc.move_to(to).await?;
+/// The state of links before a document is moved.
+struct WorkingLinks {
+    backlinks: Backlinks,
+    already_broken: Vec<Link>,
+}
 
-    let mut incoming = Vec::new();
-    for backlink in backlinks.links {
-        if !doc.is_target_of(&backlink).await? {
-            incoming.push(backlink.source);
-        }
+impl WorkingLinks {
+    async fn find(doc: &Document) -> Result<Self, AccessLibraryError> {
+        Ok(Self {
+            backlinks: doc.backlinks().await?,
+            already_broken: doc.broken_links().await?,
+        })
     }
-    incoming.dedup();
-    let mut outgoing = Vec::new();
-    for link in doc.broken_links().await? {
-        if !broken_before.contains(&link) && !outgoing.contains(&link.target) {
-            outgoing.push(link.target);
+
+    /// `doc` is the same document after the move.
+    async fn broken_by_move(self, doc: &Document) -> Result<BrokenLinks, AccessLibraryError> {
+        let mut incoming = Vec::new();
+        for backlink in self.backlinks.links {
+            if !doc.is_target_of(&backlink).await? {
+                incoming.push(backlink.source);
+            }
         }
+        incoming.dedup();
+        let mut outgoing = Vec::new();
+        for link in doc.broken_links().await? {
+            if !self.already_broken.contains(&link) && !outgoing.contains(&link.target) {
+                outgoing.push(link.target);
+            }
+        }
+        Ok(BrokenLinks {
+            incoming,
+            outgoing,
+            unreadable: self.backlinks.unreadable,
+        })
     }
-    Ok(BrokenLinks {
-        incoming,
-        outgoing,
-        unreadable: backlinks.unreadable,
-    })
 }
 
 /// Describes what the user may want to fix. Empty if there is nothing.
@@ -103,6 +125,8 @@ fn describe(broken: &BrokenLinks) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     async fn run_move(from: PathBuf, to: PathBuf) -> Result<()> {
@@ -142,7 +166,9 @@ mod tests {
         let folder = Folder::open(dir.path()).await.unwrap();
         let mut doc = folder.document("a.md").await.unwrap();
 
-        let broken = move_doc(&mut doc, Path::new("folder/a.md")).await.unwrap();
+        let links = WorkingLinks::find(&doc).await.unwrap();
+        doc.move_to("folder/a.md").await.unwrap();
+        let broken = links.broken_by_move(&doc).await.unwrap();
         assert_eq!(broken.incoming, [Path::new("b.md")]);
         assert_eq!(broken.outgoing, ["b.md"]);
     }
