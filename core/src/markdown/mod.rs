@@ -593,6 +593,11 @@ And more."#;
             "a <b>c</b> d\n",
             "a <b>c</b> ",
             "<!-- comment --> <br/>",
+            "<!-- a > b <milestone unit=\"part\" n=\"0\"/> -->\n",
+            // Not closed
+            "<!-- a\n",
+            "a <!b\n",
+            "a <? b\n",
         ] {
             let text = format!("{before}<milestone unit=\"part\" n=\"1\"/>\nMore <i>text</i>.\n");
             let md = text.to_markdown(WITH_MILESTONES);

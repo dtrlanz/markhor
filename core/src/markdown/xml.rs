@@ -68,25 +68,31 @@ pub fn parse_tag<'a>(s: &'a str) -> Option<(Range<usize>, XmlTag<'a>)> {
             }
             Some('!') => {
                 // Potential Declaration, Comment, or DTD (e.g., <!-- -->, <!DOCTYPE ...>, <![CDATA[ ... ]]>)
-                // Find the closing '>' and skip the block
-                if let Some(close_angle_relative) = s[current_pos..].find('>') {
-                    index = current_pos + close_angle_relative + 1; // Set outer loop index past the closing '>'
-                    continue; // Outer loop continues search from the new index
+                // Find its end and skip the block. If it is not closed, it is just text.
+                let rest = &s[current_pos..];
+                let end = if rest.starts_with("!--") {
+                    "-->"
+                } else if rest.starts_with("![CDATA[") {
+                    "]]>"
                 } else {
-                    // Unclosed comment/declaration/DTD block
-                    return None; // Invalid XML structure, no more valid tags possible
+                    ">"
+                };
+                if let Some(end_relative) = rest.find(end)
+                    // Another tag before the end means that this one is not closed
+                    && (end != ">" || !rest[..end_relative].contains('<'))
+                {
+                    index = current_pos + end_relative + end.len(); // Set outer loop index past the end
                 }
+                continue; // Outer loop continues search from the new index
             }
             Some('?') => {
                 // Potential Processing Instruction (e.g., <?xml ... ?>)
                 // Find the closing '>' and skip the block
                 if let Some(close_angle_relative) = s[current_pos..].find("?>") {
                     index = current_pos + close_angle_relative + 2; // Set outer loop index past "?>"
-                    continue; // Outer loop continues search from the new index
-                } else {
-                    // Unclosed processing instruction
-                    return None; // Invalid XML structure, no more valid tags possible
                 }
+                // If it is not closed, it is just text
+                continue; // Outer loop continues search from the new index
             }
             Some(c) if is_xml_name_start_char(c) => {
                 // Potential Start or Empty Tag: <name ...> or <name .../>
