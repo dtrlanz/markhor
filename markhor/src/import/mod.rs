@@ -1,16 +1,18 @@
 //! Imports a visual document into a folder: runs OCR, stores the original, and writes the
 //! recognized text as a document.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use markhor_core::{
-    library::{
-        AccessLibraryError, Document, Folder, NewSource, OnTextConflict, PartBuf, SetPartsError,
-    },
+    library::{AccessLibraryError, Document, Folder, NewSource, OnTextConflict, PartBuf},
     ocr::{OcrError, OcrInput, OcrModel, OcrOptions, OcrPage, media_type_from_url},
     permissions::Permission,
 };
 use thiserror::Error;
+use tracing::warn;
 
 #[derive(Debug, Error)]
 pub enum ImportError {
@@ -25,9 +27,6 @@ pub enum ImportError {
 
     #[error("A document named {0} already exists")]
     NameClash(PathBuf),
-
-    #[error("Failed to divide the text into pages: {0}")]
-    Parts(#[from] SetPartsError),
 
     #[error("No document name can be derived from the input")]
     UnnamedInput,
@@ -48,7 +47,8 @@ enum Original {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PageMode {
     /// Each page becomes its own part, identified by the page's zero-based index. Page boundaries
-    /// are recoverable from the part ids.
+    /// are recoverable from the part ids. If the text cannot be divided like this, for example
+    /// because a code block is not closed at the end of a page, `Milestones` is used instead.
     PartPerPage,
     /// One part. Each page is preceded by a `<milestone unit="page" n="{index}" />` marker, so the
     /// page boundaries are recoverable from the text. The markers remain in the text, including
@@ -187,42 +187,69 @@ async fn store_text(
     mode: PageMode,
     attachments: &mut Vec<PathBuf>,
 ) -> Result<(), ImportError> {
-    let mut parts = Vec::new();
-    let mut blocks = Vec::with_capacity(pages.len());
+    let mut names = HashSet::new();
+    let mut contents = Vec::with_capacity(pages.len());
     for page in pages {
         let mut markdown = page.markdown;
         for image in page.images {
             let Some(data) = image.data else { continue };
             // Image ids are only unique within a page, so the page index is part of the name.
-            let name = format!("{}-{}", page.index, image.id);
+            let name = attachment_name(&format!("{}-{}", page.index, image.id), &mut names);
             let rel = doc.write_attachment(&name, &data).await?;
             markdown = rewrite_image_link(&markdown, &image.id, &link_to(&rel));
             attachments.push(rel);
         }
-        match mode {
-            PageMode::PartPerPage => parts.push(PartBuf::new(page.index.to_string(), markdown)),
-            // The blank lines keep a page break from joining the blocks on either side of it.
-            PageMode::Milestones => blocks.push(format!(
-                "<milestone unit=\"page\" n=\"{}\" />\n\n{}",
-                page.index,
-                markdown.trim()
-            )),
-            PageMode::Merged => {
-                let trimmed = markdown.trim();
-                if !trimmed.is_empty() {
-                    blocks.push(trimmed.to_owned());
-                }
-            }
-        }
+        contents.push((page.index, markdown));
     }
 
     let mut text = doc.text_mut().await?;
     match mode {
-        PageMode::PartPerPage => text.set_parts(parts)?,
-        PageMode::Milestones | PageMode::Merged => text.set_text(blocks.join("\n\n")),
+        PageMode::PartPerPage => {
+            let parts = contents
+                .iter()
+                .map(|(index, markdown)| PartBuf::new(index.to_string(), markdown));
+            if let Err(e) = text.set_parts(parts) {
+                // Do not lose the recognized text over this
+                warn!("Storing pages with page markers instead of as parts: {e}");
+                text.set_text(with_page_markers(&contents));
+            }
+        }
+        PageMode::Milestones => text.set_text(with_page_markers(&contents)),
+        PageMode::Merged => {
+            let pages = contents.iter().map(|(_, markdown)| markdown.trim());
+            let pages: Vec<_> = pages.filter(|page| !page.is_empty()).collect();
+            text.set_text(pages.join("\n\n"));
+        }
     }
     doc.save(OnTextConflict::Fail).await?;
     Ok(())
+}
+
+/// Joins pages, given by their index and text, with a marker before each of them.
+fn with_page_markers(pages: &[(u32, String)]) -> String {
+    let pages = pages.iter().map(|(index, markdown)| {
+        // The blank lines keep a page break from joining the blocks on either side of it.
+        let markdown = markdown.trim();
+        format!("<milestone unit=\"page\" n=\"{index}\" />\n\n{markdown}")
+    });
+    pages.collect::<Vec<_>>().join("\n\n")
+}
+
+/// Turns `name` into a valid file name that is not in `names` yet, and adds it to them in lowercase.
+fn attachment_name(name: &str, names: &mut HashSet<String>) -> String {
+    let is_invalid = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
+    let name = name.replace(is_invalid, "_");
+    // Windows ignores these at the end
+    let name = name.trim_end_matches(['.', ' ']);
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) => (stem, format!(".{extension}")),
+        None => (name, String::new()),
+    };
+    let numbered = (2..).map(|n| format!("{stem}-{n}{extension}"));
+    std::iter::once(name.to_string())
+        .chain(numbered)
+        .find(|name| names.insert(name.to_lowercase()))
+        .expect("there are finitely many names")
 }
 
 /// Formats a path relative to the document's directory as a link target.
@@ -653,14 +680,15 @@ mod tests {
     async fn failed_attachment_write_removes_the_imported_document() {
         let (_collection_dir, collection) = collection().await;
         let (_src_dir, src) = source("scan.png", b"png-bytes");
-        // The first image is stored, but the second has a name that would lead elsewhere.
+        // The first image is stored, but the name of the second is too long for a file.
+        let long_id = "x".repeat(300);
         let model = FixedOcr {
             pages: vec![OcrPage {
                 index: 0,
                 markdown: "text".into(),
                 images: vec![
                     image("img-0.jpeg", b"jpeg-bytes"),
-                    image("/../../img-1.jpeg", b"jpeg-bytes"),
+                    image(&long_id, b"jpeg-bytes"),
                 ],
             }],
             fail: false,
@@ -675,10 +703,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(
-                err,
-                ImportError::Library(AccessLibraryError::InvalidAttachmentName(_))
-            ),
+            matches!(err, ImportError::Library(AccessLibraryError::Io(_))),
             "{err}"
         );
         assert_eq!(std::fs::read_dir(collection.path()).unwrap().count(), 0);
@@ -828,6 +853,78 @@ mod tests {
         assert_eq!(
             std::fs::read(collection.path().join("scan.png")).unwrap(),
             b"png-bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn pages_that_cannot_be_divided_are_stored_with_page_markers() {
+        let unclosed = "Some text\n\n```\ncode";
+        for pages in [
+            vec![page(0, unclosed), page(1, "more")],
+            // The same page twice
+            vec![page(0, "text"), page(0, "more")],
+        ] {
+            let (_collection_dir, collection) = collection().await;
+            let (_src_dir, src) = source("scan.png", b"png-bytes");
+            let contents: Vec<_> = pages.iter().map(|p| p.markdown.clone()).collect();
+            let model = FixedOcr { pages, fail: false };
+            let options = ImportOptions {
+                page_mode: PageMode::PartPerPage,
+                ..Default::default()
+            };
+            import(&collection.root(), OcrInput::Path(src), &model, &options)
+                .await
+                .unwrap();
+
+            let reopened = collection.document("scan.png").await.unwrap();
+            let text = reopened.text().await.unwrap();
+            let parts: Vec<_> = text.parts().collect();
+            assert_eq!(parts.len(), 1);
+            for content in contents {
+                assert!(parts[0].content().contains(&content));
+            }
+            assert_eq!(parts[0].content().matches("unit=\"page\"").count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn images_with_unusual_ids_are_stored() {
+        let (_collection_dir, collection) = collection().await;
+        let (_src_dir, src) = source("scan.png", b"png-bytes");
+        let ids = [
+            "a.png",
+            "a.png",
+            "A.png",
+            "x/a.png",
+            "x:a.png",
+            "/../../b.png",
+            "...",
+        ];
+        let model = FixedOcr {
+            pages: vec![OcrPage {
+                index: 0,
+                markdown: "![](x/a.png)".into(),
+                images: ids.iter().map(|id| image(id, id.as_bytes())).collect(),
+            }],
+            fail: false,
+        };
+        import(
+            &collection.root(),
+            OcrInput::Path(src),
+            &model,
+            &with_images(),
+        )
+        .await
+        .unwrap();
+
+        let dir = collection.path().join(ATTACHMENTS_DIR);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), ids.len());
+        let reopened = collection.document("scan.png").await.unwrap();
+        let text = reopened.text().await.unwrap();
+        let targets = image_destinations(text.parts().next().unwrap().content());
+        assert_eq!(
+            std::fs::read(collection.path().join(&targets[0])).unwrap(),
+            b"x/a.png"
         );
     }
 }

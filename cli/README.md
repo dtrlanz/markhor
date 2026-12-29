@@ -71,7 +71,9 @@ folder.
     `<milestone unit="page" n="{index}" />` marker, where `n` is the zero-based
     page index. The markers stay in the text, including what chunkers and
     embedding models see.
-  - `parts`: each page becomes its own part.
+  - `parts`: each page becomes its own part. If the text cannot be divided like this, for
+    example because a code block is not closed at the end of a page, `milestones` is used
+    instead.
   - `merged`: pages are joined by blank lines, with no markers. Page boundaries
     are lost.
 - `--access` sets the access level of the new document in terms of permissions
