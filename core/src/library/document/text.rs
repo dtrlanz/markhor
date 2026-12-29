@@ -246,26 +246,6 @@ fn join_parts(parts: &[PartBuf], unit: &str) -> String {
     text
 }
 
-/// Replaces the markers that divide `text` into parts with spaces, so that everything else keeps its
-/// position. `doc_parts` is the metadata field.
-///
-/// Markdown parsers would otherwise take text directly after a marker for HTML.
-pub(super) fn blank_markers(text: &str, doc_parts: Option<&str>) -> String {
-    let mut blanked = text.to_string();
-    let Some(unit) = part_unit(doc_parts) else {
-        return blanked;
-    };
-    for region in text.to_markdown(WITH_MILESTONES).regions() {
-        let end = region.range.start;
-        if &*region.unit == unit
-            && let Some(start) = text[..end].rfind("<milestone")
-        {
-            blanked.replace_range(start..end, &" ".repeat(end - start));
-        }
-    }
-    blanked
-}
-
 /// Splits `text` at the markers with the given unit. Exporting the parts gives the same text again.
 ///
 /// Text before the first marker becomes a part without an ID. Markers whose ID is already used are
@@ -1031,6 +1011,11 @@ mod tests {
                 vec![PartBuf::new("a", "<!-- open"), PartBuf::new("b", "-->")],
                 SetPartsError::Inseparable("a".into()),
             ),
+            // So does the code block
+            (
+                vec![PartBuf::new("a", "```\ncode"), PartBuf::new("b", "```")],
+                SetPartsError::Inseparable("a".into()),
+            ),
         ] {
             let mut data = import(THREE_PARTS);
             assert_eq!(data.view_mut().set_parts(parts), Err(expected));
@@ -1040,14 +1025,7 @@ mod tests {
 
     #[test]
     fn unclosed_tags_do_not_hide_the_next_marker() {
-        for content in [
-            "<!-- open",
-            "a <!b",
-            "a <? b",
-            "<![CDATA[ a",
-            "<div",
-            "```\ncode",
-        ] {
+        for content in ["<!-- open", "a <!b", "a <? b", "<![CDATA[ a", "<div"] {
             let parts = vec![PartBuf::new("1", content), PartBuf::new("2", "two")];
             let data = set_parts("", parts).expect(content);
             let text = data.export(&mut None).unwrap();

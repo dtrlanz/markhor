@@ -10,7 +10,7 @@ use std::{
 use percent_encoding::percent_decode_str;
 use tokio::fs;
 
-use super::{Document, Storage, TextLocation, text::blank_markers};
+use super::{Document, Storage, TextLocation};
 use crate::{
     library::AccessLibraryError,
     markdown::{Link, ToMarkdown, WITH_MILESTONES},
@@ -127,7 +127,7 @@ impl Document {
         // References can be defined in another part, so search the text as a whole
         let mut doc_parts = self.metadata.doc_parts.clone();
         let text = self.text().await?.export(&mut doc_parts);
-        let text = blank_markers(&text.unwrap_or_default(), doc_parts.as_deref());
+        let text = text.unwrap_or_default();
         Ok(text.to_markdown(WITH_MILESTONES).links())
     }
 

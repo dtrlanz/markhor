@@ -19,7 +19,6 @@ use super::{
     Document, MovePlan, front_matter,
     links::{join, resolve, split_suffix, with_md},
     replace_file,
-    text::blank_markers,
 };
 use crate::{
     library::{AccessLibraryError, COLLECTION_CONFIG_DIR, HashValue},
@@ -357,8 +356,7 @@ impl Relinker<'_> {
         let mut replacements = Vec::new();
         let mut seen = HashSet::new();
 
-        let searchable = blank_markers(text, document.metadata.doc_parts.as_deref());
-        for (link, range) in searchable.to_markdown(WITH_MILESTONES).links_with_ranges() {
+        for (link, range) in text.to_markdown(WITH_MILESTONES).links_with_ranges() {
             // Several links can share one definition, as in `[a][x] [b][x]`
             if let Some(range) = &range
                 && !seen.insert(range.start)

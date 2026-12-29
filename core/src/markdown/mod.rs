@@ -7,6 +7,7 @@ use crate::markdown::traversal::{Traversal, TraversalEvent};
 use crate::markdown::xml::XmlTag;
 
 mod display;
+mod parser;
 mod to_markdown;
 mod traversal;
 mod xml;
@@ -142,10 +143,11 @@ impl<'a> Markdown<'a> {
     /// target is written differently because of escapes. Reference links all have the position of
     /// their shared definition.
     pub(crate) fn links_with_ranges(&self) -> Vec<(Link, Option<Range<usize>>)> {
-        let options = self.options.md_options | pulldown_cmark::Options::ENABLE_WIKILINKS;
-        Parser::new_ext(self.content, options)
-            .filter_map(|event| match event {
-                Event::Start(
+        let mut md = self.clone();
+        md.options.md_options |= pulldown_cmark::Options::ENABLE_WIKILINKS;
+        Traversal::new(&md)
+            .filter_map(|(event, _)| match event {
+                TraversalEvent::Markdown(Event::Start(
                     Tag::Link {
                         link_type,
                         dest_url,
@@ -156,25 +158,28 @@ impl<'a> Markdown<'a> {
                         dest_url,
                         ..
                     },
-                ) => {
+                )) => {
                     let is_wiki = matches!(link_type, LinkType::WikiLink { .. });
                     let target = match dest_url.strip_suffix('\\') {
                         // In tables, `|` is escaped, as in `[[target\|text]]`
                         Some(target) if is_wiki => target,
                         _ => &dest_url,
                     };
-                    // If nothing had to be unescaped, the parser returns a slice of the text
-                    let start =
-                        (target.as_ptr() as usize).checked_sub(self.content.as_ptr() as usize);
-                    let range = start
-                        .map(|start| start..start + target.len())
-                        .filter(|range| self.content.get(range.clone()) == Some(target));
+                    let range = self.position_of(target);
                     let target = target.to_string();
                     Some((Link { target, is_wiki }, range))
                 }
                 _ => None,
             })
             .collect()
+    }
+
+    /// The position of `part` if it is a slice of the text. The parser returns slices if nothing had
+    /// to be unescaped.
+    fn position_of(&self, part: &str) -> Option<Range<usize>> {
+        let start = (part.as_ptr() as usize).checked_sub(self.content.as_ptr() as usize)?;
+        let range = start..start + part.len();
+        (self.content.get(range.clone()) == Some(part)).then_some(range)
     }
 
     pub fn to_html(&self) -> String {
@@ -644,5 +649,125 @@ Some text."#;
 
         let skipped = md.skip_metadata();
         assert_eq!(skipped.content, text);
+    }
+
+    const PAGE_1: &str = "<milestone unit=\"page\" n=\"1\"/>\n";
+    const PAGE_2: &str = "<milestone unit=\"page\" n=\"2\"/>\n";
+
+    fn link_targets(text: &str) -> Vec<String> {
+        let links = text.to_markdown(WITH_MILESTONES).links_with_ranges();
+        links
+            .into_iter()
+            .map(|(link, range)| {
+                // The range is the position of the target
+                assert_eq!(&text[range.unwrap()], link.target, "{text}");
+                link.target
+            })
+            .collect()
+    }
+
+    #[test]
+    fn links_directly_after_milestones() {
+        for (text, expected) in [
+            (
+                format!("{PAGE_1}[a](x.md) [[y]] ![](z.png)"),
+                vec!["x.md", "y", "z.png"],
+            ),
+            (format!("text\n{PAGE_1}[a](x.md) [[y]]"), vec!["x.md", "y"]),
+            (
+                format!("text {} [a](x.md) [[y]]", PAGE_1.trim()),
+                vec!["x.md", "y"],
+            ),
+            (
+                format!("{PAGE_1}- [a](x.md)\n\n- [b](y.md)"),
+                vec!["x.md", "y.md"],
+            ),
+        ] {
+            assert_eq!(link_targets(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn link_references_across_milestones() {
+        for text in [
+            format!("[n]: x.md\n\n{PAGE_1}[a][n]"),
+            format!("{PAGE_1}[a][n]\n\n[n]: x.md"),
+            format!("{PAGE_1}[a][n]\n\n{PAGE_2}[n]: x.md"),
+            format!("[a][N]\n\n{PAGE_1}[n]: x.md"),
+            format!("text\n{PAGE_1}[a][n]\n\n[n]: x.md"),
+        ] {
+            assert_eq!(link_targets(&text), ["x.md"], "{text}");
+        }
+    }
+
+    #[test]
+    fn links_in_code_after_milestones_are_ignored() {
+        let text = format!("{PAGE_1}```\n[a](x.md)\n\n[b](y.md)\n```\n\n[c](z.md)");
+        assert_eq!(link_targets(&text), ["z.md"]);
+    }
+
+    #[test]
+    fn links_in_html_are_ignored() {
+        assert!(link_targets("<div>\n[a](x.md)\n</div>").is_empty());
+    }
+
+    #[test]
+    fn code_directly_after_milestone_does_not_hide_the_next_one() {
+        let text = format!("{PAGE_1}```\na\n\nb\n```\n\n{PAGE_2}text");
+        let md = text.to_markdown(WITH_MILESTONES);
+        let regions: Vec<_> = md.regions().map(|r| r.content().to_string()).collect();
+        assert_eq!(regions, ["\n```\na\n\nb\n```\n\n", "\ntext"]);
+    }
+
+    #[test]
+    fn milestones_in_code_are_ignored() {
+        let text = format!("{PAGE_1}```\na\n\n{PAGE_2}b\n```\n");
+        let md = text.to_markdown(WITH_MILESTONES);
+        assert_eq!(md.regions().count(), 1);
+    }
+
+    #[test]
+    fn text_after_milestones_is_not_metadata() {
+        let text = format!("{PAGE_1}---\na: b\n---\n[a](x.md)");
+        assert_eq!(link_targets(&text), ["x.md"]);
+        let md = text.to_markdown(WITH_MILESTONES);
+        let metadata = |event: &TraversalEvent| {
+            matches!(
+                event,
+                TraversalEvent::Markdown(Event::Start(Tag::MetadataBlock(_)))
+            )
+        };
+        assert!(!Traversal::new(&md).any(|(event, _)| metadata(&event)));
+    }
+
+    #[test]
+    fn several_milestones_in_a_paragraph_do_not_hide_what_follows() {
+        let (page_1, page_2) = (PAGE_1.trim(), PAGE_2.trim());
+        let page_3 = "<milestone unit=\"page\" n=\"3\"/>";
+        for paragraph in [
+            format!("a {page_1} [b](b.md) {page_2} c"),
+            format!("a {page_1} [b](b.md) `code {page_3}` {page_2} c"),
+            format!("`code {page_3}` {page_1} [b](b.md) {page_2} c"),
+        ] {
+            let text = format!("{paragraph}\n\n[d](d.md) {page_3}\n\n[e](e.md)");
+            assert_eq!(link_targets(&text), ["b.md", "d.md", "e.md"], "{text}");
+            let md = text.to_markdown(WITH_MILESTONES);
+            let ids: Vec<_> = md.regions().map(|r| r.value.to_string()).collect();
+            assert_eq!(ids, ["1", "2", "3"], "{text}");
+        }
+    }
+
+    #[test]
+    fn long_text_is_divided_like_short_text() {
+        for (count, words) in [(2000, 1), (3, 5000)] {
+            // The code would hide the next milestone if the text was cut off inside of it
+            let page = format!("```\n{}\n\n```\n", "word ".repeat(words));
+            let text: String = (0..count)
+                .map(|n| format!("<milestone unit=\"page\" n=\"{n}\"/>\n{page}[a](x.md)\n"))
+                .collect();
+            let md = text.to_markdown(WITH_MILESTONES);
+            assert_eq!(md.regions().count(), count);
+            assert_eq!(link_targets(&text).len(), count);
+        }
     }
 }

@@ -1,167 +1,103 @@
 use std::{collections::VecDeque, fmt::Debug, ops::Range};
 
-use pulldown_cmark::{CowStr, Event, HeadingLevel, OffsetIter, Parser, Tag, TagEnd};
+use pulldown_cmark::{CowStr, Event, HeadingLevel, Tag, TagEnd};
 use tracing::warn;
 
 use crate::markdown::{
     Markdown,
-    xml::{self, XmlTag},
+    parser::{Parser, find_tag},
+    xml::XmlTag,
 };
 
 #[derive(Debug)]
 pub struct Traversal<'a> {
     pub(crate) md: &'a Markdown<'a>,
-    parser: OffsetIter<'a>,
+    parser: Parser<'a>,
     node_stack: Vec<TraversalNode<'a>>,
     event_queue: VecDeque<(TraversalEvent<'a>, Range<usize>)>,
 }
 
 impl<'a> Traversal<'a> {
     pub fn new(md: &'a Markdown<'a>) -> Self {
-        let parser =
-            pulldown_cmark::Parser::new_ext(md.content, md.options.md_options).into_offset_iter();
-
         Traversal {
             md,
-            parser,
+            parser: Parser::new(md),
             node_stack: Vec::new(),
             event_queue: VecDeque::new(),
         }
     }
 
-    fn parse_paragraph(&mut self, range: Range<usize>, parse_exact_range: bool) {
-        // If we need to parse exact range, create a new parser for the paragraph range.
-        // This may be necessary if previous markdown nodes overlapped with an XML tag.
-        let mut range_parser = if parse_exact_range {
-            // Iterate main parser until paragraph end to ensure it resumes from the
-            // correct position afterwards.
-            while let Some((event, _)) = self.parser.next() {
-                if event == Event::End(TagEnd::Paragraph) || event == Event::End(TagEnd::HtmlBlock)
-                {
-                    break;
-                }
-            }
-
-            // Create parser for paragraph range
-            Some(Parser::new(&self.md.content[range.clone()]).into_offset_iter())
-        } else {
-            None
+    /// Creates all events between the start and end of a paragraph or HTML block, whose start was the
+    /// last event of the main parser.
+    fn parse_paragraph(&mut self, range: Range<usize>) {
+        let is_end = |event: &Event| {
+            matches!(
+                event,
+                Event::End(TagEnd::Paragraph) | Event::End(TagEnd::HtmlBlock)
+            )
         };
+        let events = self.parser.by_ref();
+        let events = events.take_while(|(event, _)| !is_end(event)).collect();
+        self.process_events(events, range);
+    }
 
-        // Check if paragraph contains an XML tag
-        let mut offset = 0;
-        let (xml_range, xml_tag) = loop {
-            // Search for next XML tag within the given range
-            let parse_result = xml::parse_tag(&self.md.content[range.start + offset..range.end]);
-            if let Some((xml_rel_range, xml_tag)) = parse_result {
-                // Check if XML tag passes filter
-                if self
-                    .md
-                    .options
-                    .xml_filter
-                    .as_ref()
-                    .map_or(false, |filter| filter(&xml_tag))
-                {
-                    // convert relative range to absolute range
-                    let start = range.start + offset;
-                    let xml_range = (start + xml_rel_range.start)..(start + xml_rel_range.end);
-                    break (xml_range, xml_tag);
-                }
-                // Continue searching for next XML tag
-                offset += xml_rel_range.end;
-            } else {
-                // No XML tag found, push the entire paragraph as is
-                // Use the appropriate parser. No need to adjust offsets here since range is not
-                // used.
-                let parser = range_parser.as_mut().unwrap_or(&mut self.parser);
-                while let Some((event, range)) = parser.next() {
-                    if event == Event::End(TagEnd::Paragraph)
-                        || event == Event::End(TagEnd::HtmlBlock)
-                    {
-                        break;
-                    }
-                    self.event_queue
-                        .push_back((TraversalEvent::Markdown(event), range));
-                }
-                return;
-            };
+    /// Parses the rest of a paragraph after an XML tag.
+    fn parse_rest_of_paragraph(&mut self, range: Range<usize>) {
+        let is_delimiter = |event: &Event| {
+            matches!(
+                event,
+                Event::Start(Tag::Paragraph | Tag::HtmlBlock)
+                    | Event::End(TagEnd::Paragraph | TagEnd::HtmlBlock)
+            )
         };
+        let events = self.parser.for_range(range.clone());
+        let events = events.filter(|(event, _)| !is_delimiter(event)).collect();
+        self.process_events(events, range);
+    }
 
-        // Closure to get next event from appropriate parser
-        let mut next_event = || {
-            if xml_range.start == range.start {
-                // Paragraph begins with XML tag, skip markdown parsing
-                None
-            } else if let Some(parser) = range_parser.as_mut() {
-                // Parser for exact range exists, we need to use it
-                parser
-                    .next()
-                    // Adjust offsets to be absolute
-                    .map(|(e, r)| (e, (r.start + range.start)..(r.end + range.start)))
-            } else {
-                // Use main parser
-                self.parser.next()
-            }
+    /// Queues the Markdown `events` in the given range, which is part of a paragraph, along with the
+    /// events for XML tags.
+    fn process_events(&mut self, events: Vec<(Event<'a>, Range<usize>)>, range: Range<usize>) {
+        let tag = find_tag(self.md.content, range.clone(), &self.md.options);
+        let Some((xml_range, xml_tag)) = tag else {
+            let events = events.into_iter();
+            self.event_queue
+                .extend(events.map(|(event, range)| (TraversalEvent::Markdown(event), range)));
+            return;
         };
 
         // Process markdown nodes up to the XML tag
-        while let Some((event, range)) = next_event() {
-            if event == Event::End(TagEnd::Paragraph) || event == Event::End(TagEnd::HtmlBlock) {
-                break;
-            }
-            if range.end <= xml_range.start {
-                // Entire markdown node is before the XML tag
-                // Keep calm and carry on
+        for (event, node_range) in events {
+            if node_range.end <= xml_range.start {
                 self.event_queue
-                    .push_back((TraversalEvent::Markdown(event), range));
+                    .push_back((TraversalEvent::Markdown(event), node_range));
                 continue;
-            } else if range.start < xml_range.start {
-                // Markdown node overlaps with start of XML tag
-                // Proceed depending on the node type
-                let (node_event, node_end) = match event {
-                    // Text nodes are clipped to the start of the XML tag
-                    Event::Text(_) => {
-                        let clipped_text = &self.md.content[range.start..xml_range.start];
-                        let text_event =
-                            TraversalEvent::Markdown(Event::Text(CowStr::from(clipped_text)));
-                        (text_event, xml_range.start)
-                    }
-                    // Inline code overrides xml parsing
-                    Event::Code(code) => {
-                        let code_event = TraversalEvent::Markdown(Event::Code(code));
-                        (code_event, range.end)
-                    }
-                    // Todo: handle other markdown node types
-                    // For now, convert to text and trigger warning
-                    _ => {
-                        warn!(
-                            "Markdown node {:?} overlaps with XML tag, converting to text",
-                            event
-                        );
-                        let clipped_text = &self.md.content[range.start..xml_range.start];
-                        let text_event =
-                            TraversalEvent::Markdown(Event::Text(CowStr::from(clipped_text)));
-                        (text_event, xml_range.start)
-                    }
-                };
-                self.event_queue.push_back((node_event, range.clone()));
-
-                if node_end == xml_range.start {
-                    // Proceed to process the XML tag
-                    break;
-                }
-                // Do not process XML tag invalidated by overlapping markdown node
-                // Parse rest of paragraph
-                self.parse_paragraph(node_end..range.end, false);
-                return;
-            } else if range.start == xml_range.start {
-                // Previous markdown node ended where XML tag starts
-                // Proceed to process the XML tag
-                break;
-            } else {
-                // Should not happen if markdown offsets are contiguous and above logic is correct
-                unreachable!();
             }
+            if node_range.start >= xml_range.start {
+                break;
+            }
+            // Markdown node overlaps with start of XML tag
+            if let Event::Code(_) = event {
+                // Inline code overrides xml parsing
+                let rest = node_range.end..range.end;
+                self.event_queue
+                    .push_back((TraversalEvent::Markdown(event), node_range));
+                self.parse_rest_of_paragraph(rest);
+                return;
+            }
+            if !matches!(event, Event::Text(_)) {
+                // Todo: handle other markdown node types
+                warn!(
+                    "Markdown node {:?} overlaps with XML tag, converting to text",
+                    event
+                );
+            }
+            // Text nodes are clipped to the start of the XML tag
+            let clipped_text = &self.md.content[node_range.start..xml_range.start];
+            let text_event = Event::Text(CowStr::from(clipped_text));
+            self.event_queue
+                .push_back((TraversalEvent::Markdown(text_event), node_range));
+            break;
         }
 
         // Process the XML tag
@@ -214,7 +150,7 @@ impl<'a> Traversal<'a> {
         }
 
         // Parse rest of paragraph after XML tag
-        self.parse_paragraph(xml_range.end..range.end, true);
+        self.parse_rest_of_paragraph(xml_range.end..range.end);
     }
 
     /// Creates paragraph start and end events around the current event queue, reordering certain
@@ -223,15 +159,6 @@ impl<'a> Traversal<'a> {
     /// Assumes that the event queue contains only events for a single paragraph, not including the
     /// paragraph start and end events.
     fn fix_paragraph_delimitation(&mut self, range: Range<usize>) {
-        // Remove any extraneous paragraph start events within the paragraph. These may be created
-        // when constructing a new parser to resume parsing after an XML tag (when `parse_exact_range`
-        // is true).
-        self.event_queue.retain(|(event, _)| match event {
-            TraversalEvent::Markdown(Event::Start(Tag::Paragraph)) => false,
-            TraversalEvent::Markdown(Event::Start(Tag::HtmlBlock)) => false,
-            _ => true,
-        });
-
         // Determine index for paragraph start event. Some paragraph-initial events
         // should be queued before it (e.g., xml start & empty tags).
         let mut start_index = 0;
@@ -258,6 +185,13 @@ impl<'a> Traversal<'a> {
                 }
             }
             end_index -= 1;
+        }
+        // A line break before the final tags is not part of the paragraph
+        while end_index > start_index
+            && self.event_queue[end_index - 1].0 == TraversalEvent::Markdown(Event::SoftBreak)
+        {
+            end_index -= 1;
+            self.event_queue.remove(end_index);
         }
         // Do not create empty paragraphs
         if start_index < end_index {
@@ -468,7 +402,7 @@ impl<'a> Iterator for Traversal<'a> {
                 Event::Start(Tag::Paragraph) => {
                     // Parse paragraph for possible XML tags
                     // This will create all relevant events between start and end of paragraph
-                    self.parse_paragraph(range.clone(), false);
+                    self.parse_paragraph(range.clone());
 
                     self.fix_paragraph_delimitation(range);
 
@@ -487,7 +421,7 @@ impl<'a> Iterator for Traversal<'a> {
 
                     // Parse paragraph for possible XML tags
                     // This will create all relevant events between start and end of paragraph
-                    self.parse_paragraph(range.clone(), false);
+                    self.parse_paragraph(range.clone());
 
                     // Convert HTML line nodes to text nodes within the paragraph
                     for (event, _) in self.event_queue.iter_mut() {
@@ -890,7 +824,8 @@ Some paragraph text.
                     attributes: vec![],
                 },
                 TraversalEvent::Markdown(Event::Start(Tag::Paragraph)),
-                TraversalEvent::Markdown(Event::Text(CowStr::from("Some paragraph text.\n"))),
+                TraversalEvent::Markdown(Event::Text(CowStr::from("Some paragraph text."))),
+                TraversalEvent::Markdown(Event::SoftBreak),
                 TraversalEvent::XmlStart {
                     name: "my_tag",
                     attributes: vec![],
@@ -917,7 +852,8 @@ More text."#,
                     attributes: vec![],
                 },
                 TraversalEvent::Markdown(Event::Start(Tag::Paragraph)),
-                TraversalEvent::Markdown(Event::Text(CowStr::from("Some paragraph text.\n"))),
+                TraversalEvent::Markdown(Event::Text(CowStr::from("Some paragraph text."))),
+                TraversalEvent::Markdown(Event::SoftBreak),
                 TraversalEvent::RegionEnd {
                     unit: CowStr::from("chapter"),
                 },
