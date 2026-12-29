@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use tokio::fs;
 
+use super::is_case_change;
 use crate::library::AccessLibraryError;
 
 const DIR_SUFFIX: &str = "_files";
@@ -25,6 +26,29 @@ fn candidates(source: &Path) -> Vec<String> {
     // Both are the same if the source has no extension
     candidates.dedup();
     candidates
+}
+
+/// The name for the attachments directory `dir` of `source` once that is at `new_source`. `None` if it
+/// should stay the same, because it was not named after the document or no other name is available.
+pub(super) async fn new_name(
+    dir: &str,
+    source: &Path,
+    new_source: &Path,
+) -> Result<Option<String>, AccessLibraryError> {
+    if !candidates(source).iter().any(|name| name == dir) {
+        return Ok(None);
+    }
+    let old_dir = absolute_dir(source, dir);
+    for name in candidates(new_source) {
+        if name == dir {
+            return Ok(None);
+        }
+        let new_dir = new_source.with_file_name(&name);
+        if !fs::try_exists(&new_dir).await? || is_case_change(&old_dir, &new_dir).await {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 /// Creates a directory for the attachments of `source`. Returns its name.

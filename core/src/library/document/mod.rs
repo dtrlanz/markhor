@@ -75,6 +75,9 @@ enum Storage {
 struct MovePlan {
     new_path: PathBuf,
     new_storage: Storage,
+    /// The new name of the attachments directory, if it changes. The metadata in the file has to be
+    /// updated before the move is carried out.
+    new_attachments: Option<String>,
     /// The old and new paths of all files and directories to rename.
     moves: Vec<(PathBuf, PathBuf)>,
 }
@@ -919,12 +922,18 @@ impl Document {
     /// move. In case of an error, the document stays where it was.
     #[instrument(skip(self, path), fields(from = %self.path().display(), to = %path.as_ref().display()), err(level = "debug"))]
     pub async fn move_to(&mut self, path: impl AsRef<Path>) -> Result<(), AccessLibraryError> {
-        let plan = self.plan_move(path.as_ref()).await?;
+        let plan = self.plan_move(path.as_ref(), false).await?;
         self.carry_out(plan).await
     }
 
-    /// Checks whether the document can be moved to `path`, and what this involves.
-    async fn plan_move(&self, path: &Path) -> Result<MovePlan, AccessLibraryError> {
+    /// Checks whether the document can be moved to `path`, and what this involves. If
+    /// `rename_attachments`, their directory is renamed if it is named after the document. This
+    /// requires updating the metadata and links.
+    async fn plan_move(
+        &self,
+        path: &Path,
+        rename_attachments: bool,
+    ) -> Result<MovePlan, AccessLibraryError> {
         let old_path = self.absolute_path.clone();
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(AccessLibraryError::InvalidDocumentName(path.to_path_buf()));
@@ -973,13 +982,28 @@ impl Document {
             }
             Storage::FrontMatter => Storage::FrontMatter,
         };
-        if let Some(dir) = &self.metadata.attachments
-            && old_path.parent() != new_path.parent()
-        {
+        let mut new_attachments = None;
+        if let Some(dir) = &self.metadata.attachments {
             let old_dir = attachments::absolute_dir(&old_path, dir);
-            if fs::try_exists(&old_dir).await? {
-                self.check_attachments_not_shared(&old_dir).await?;
-                moves.push((old_dir, attachments::absolute_dir(&new_path, dir)));
+            if rename_attachments {
+                new_attachments = attachments::new_name(dir, &old_path, &new_path).await?;
+            }
+            let is_same_folder = old_path.parent() == new_path.parent();
+            let has_to_move = !is_same_folder || new_attachments.is_some();
+            if !has_to_move || !fs::try_exists(&old_dir).await? {
+                new_attachments = None;
+            } else {
+                match self.check_attachments_not_shared(&old_dir).await {
+                    Ok(()) => {
+                        let new_dir = new_attachments.as_ref().unwrap_or(dir);
+                        moves.push((old_dir, attachments::absolute_dir(&new_path, new_dir)));
+                    }
+                    // It can stay where it is
+                    Err(AccessLibraryError::AttachmentsShared { .. }) if is_same_folder => {
+                        new_attachments = None;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         for (from, to) in &moves {
@@ -991,6 +1015,7 @@ impl Document {
         Ok(MovePlan {
             new_path,
             new_storage,
+            new_attachments,
             moves,
         })
     }
@@ -999,6 +1024,9 @@ impl Document {
         rename_all(&plan.moves).await?;
         self.absolute_path = plan.new_path;
         self.storage = plan.new_storage;
+        if plan.new_attachments.is_some() {
+            self.metadata.attachments = plan.new_attachments;
+        }
         self.metadata_hash = OnceLock::new();
         self.cache
             .move_to(&self.absolute_path, &self.collection)

@@ -13,6 +13,7 @@ use std::{
 
 use serde_yaml_ng::Value;
 use tokio::fs;
+use tracing::error;
 
 use super::{
     Document, MovePlan, front_matter,
@@ -70,7 +71,7 @@ pub enum ManualLinkReason {
 struct FileEdits {
     /// The document, as a path within the collection after the move.
     source: PathBuf,
-    /// Absolute path of the file before the move.
+    /// Absolute path of the file. For the moved document, this is the path before the move.
     path: PathBuf,
     /// The content that the edits are based on.
     content: String,
@@ -79,18 +80,18 @@ struct FileEdits {
 }
 
 impl FileEdits {
-    /// Changes the file, which is now at `path`.
-    async fn apply(mut self, path: &Path) -> Result<(), AccessLibraryError> {
-        if fs::read_to_string(path).await? != self.content {
-            return Err(AccessLibraryError::TextConflict(path.to_path_buf()));
+    async fn apply(&self) -> Result<(), AccessLibraryError> {
+        if fs::read_to_string(&self.path).await? != self.content {
+            return Err(AccessLibraryError::TextConflict(self.path.clone()));
         }
+        let mut content = self.content.clone();
         // From back to front, so that the other ranges stay valid
-        self.replacements
-            .sort_by_key(|(range, _)| Reverse(range.start));
-        for (range, new) in self.replacements {
-            self.content.replace_range(range, &new);
+        let mut replacements: Vec<_> = self.replacements.iter().collect();
+        replacements.sort_by_key(|(range, _)| Reverse(range.start));
+        for (range, new) in replacements {
+            content.replace_range(range.clone(), new);
         }
-        fs::write(path, self.content).await?;
+        fs::write(&self.path, content).await?;
         Ok(())
     }
 }
@@ -109,51 +110,105 @@ impl Document {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<LinkChanges, AccessLibraryError> {
-        let plan = self.plan_move(path.as_ref()).await?;
+        let plan = self.plan_move(path.as_ref(), false).await?;
         self.link_changes_of(&plan).await
     }
 
     /// Moves the document like [`Self::move_to`], and updates links so that they lead to the same
     /// files as before. Only their targets are changed.
     ///
+    /// The attachments directory is renamed along with the document if it was named after it, and if
+    /// nothing else needs the old name.
+    ///
     /// Also returns the documents whose links could not be updated.
     ///
     /// # Errors
     ///
     /// Returns an error if the document was not moved. In that case, no links are changed either. This
-    /// happens if the document has unsaved changes and also links to update.
+    /// happens if the document has unsaved changes and its file has to be updated.
     pub async fn move_and_update_links(
         &mut self,
         path: impl AsRef<Path>,
     ) -> Result<(LinkChanges, Vec<(PathBuf, AccessLibraryError)>), AccessLibraryError> {
-        let plan = self.plan_move(path.as_ref()).await?;
+        let mut plan = self.plan_move(path.as_ref(), true).await?;
         let mut changes = self.link_changes_of(&plan).await?;
+        if let Some(new_dir) = &plan.new_attachments
+            && !self.rename_in_metadata(new_dir, &mut changes).await?
+        {
+            plan = self.plan_move(path.as_ref(), false).await?;
+            changes = self.link_changes_of(&plan).await?;
+        }
         if changes.own_edits.is_some() && self.has_unsaved_changes() {
             return Err(AccessLibraryError::UnsavedChanges(
                 self.absolute_path.clone(),
             ));
         }
-        self.carry_out(plan).await?;
+        // Do this first, since the document depends on it if the attachments directory is renamed
+        match changes.own_edits.take() {
+            Some(edits) => {
+                edits.apply().await?;
+                if let Err(e) = self.carry_out(plan).await {
+                    if let Err(e) = fs::write(&edits.path, &edits.content).await {
+                        error!("Could not undo the changes to {:?}: {e}", edits.path);
+                    }
+                    return Err(e);
+                }
+                // Load it again on next use
+                self.text = Default::default();
+            }
+            None => self.carry_out(plan).await?,
+        }
 
         let mut failed = Vec::new();
-        if let Some(edits) = changes.own_edits.take()
-            && let Some(path) = self.markdown_file()
-        {
-            let source = edits.source.clone();
-            if let Err(e) = edits.apply(path).await {
-                failed.push((source, e));
-            }
-            // Load it again on next use
-            self.text = Default::default();
-        }
         for edits in changes.edits.drain(..) {
-            let source = edits.source.clone();
-            let path = edits.path.clone();
-            if let Err(e) = edits.apply(&path).await {
-                failed.push((source, e));
+            if let Err(e) = edits.apply().await {
+                failed.push((edits.source, e));
             }
         }
         Ok((changes, failed))
+    }
+
+    /// Adds what is needed to rename the attachments directory to `new_dir` in the metadata. Returns
+    /// `false` if something would still need the old name.
+    async fn rename_in_metadata(
+        &self,
+        new_dir: &str,
+        changes: &mut LinkChanges,
+    ) -> Result<bool, AccessLibraryError> {
+        let old_dir = self.metadata.attachments.as_deref().unwrap_or_default();
+        let prefix = format!("{old_dir}/");
+        if changes.manual.iter().any(|l| l.target.contains(&prefix)) {
+            return Ok(false);
+        }
+        let mut edits = match changes.own_edits.take() {
+            Some(edits) => edits,
+            None => {
+                let path = self.sidecar_path().unwrap_or(&self.absolute_path);
+                FileEdits {
+                    source: self.path().to_path_buf(),
+                    path: path.to_path_buf(),
+                    content: fs::read_to_string(path).await?,
+                    replacements: Vec::new(),
+                }
+            }
+        };
+        // It may be used in ways that are not recognized as links, such as HTML
+        let count = |text: &str| text.matches(&prefix).count();
+        let replaced = edits.replacements.iter();
+        let updated: usize = replaced
+            .map(|(range, _)| count(&edits.content[range.clone()]))
+            .sum();
+        if count(&edits.content) > updated {
+            return Ok(false);
+        }
+        let block = front_matter::split(&edits.content).0;
+        let field = ("attachments".into(), Some(new_dir.into()));
+        let Some(new_block) = front_matter::update(block, &[field]) else {
+            return Ok(false);
+        };
+        edits.replacements.push((0..block.len(), new_block));
+        changes.own_edits = Some(edits);
+        Ok(true)
     }
 
     async fn link_changes_of(&self, plan: &MovePlan) -> Result<LinkChanges, AccessLibraryError> {
@@ -848,12 +903,180 @@ mod tests {
         move_doc(&dir, "scan.pdf", "folder/new.pdf").await;
         assert_eq!(
             read_file(&dir, "index.md").await,
-            "[a](folder/new.pdf) [b](folder/new.md) [[new]] ![](folder/scan_files/a.png) ![[a.png]]"
+            "[a](folder/new.pdf) [b](folder/new.md) [[new]] ![](folder/new_files/a.png) ![[a.png]]"
         );
         assert_eq!(
             read_file(&dir, "folder/new.md").await,
-            "---\nsidecar_for: pdf\ntext: sidecar\nattachments: scan_files\n---\n![](scan_files/a.png) [x](../index.md)"
+            "---\nsidecar_for: pdf\ntext: sidecar\nattachments: new_files\n---\n![](new_files/a.png) [x](../index.md)"
         );
+    }
+
+    #[tokio::test]
+    async fn attachments_directory_is_renamed_with_its_document() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.txt" => "text",
+            "scan.md" => "---\nsidecar_for: txt\ntext: source\n# comment\nattachments: scan_files\n---\n",
+            "scan_files" => {
+                "a.png" => "a",
+            },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "scan.txt").await;
+        doc.move_and_update_links("new.txt").await.unwrap();
+        assert!(dir.join("new_files/a.png").exists());
+        assert!(!dir.join("scan_files").exists());
+        assert_eq!(
+            read_file(&dir, "new.md").await,
+            "---\nsidecar_for: txt\ntext: source\n# comment\nattachments: new_files\n---\n"
+        );
+        // The open document knows about it
+        let path = doc.write_attachment("b.png", b"b").await.unwrap();
+        assert_eq!(path, Path::new("new_files").join("b.png"));
+        doc.save(OnTextConflict::Fail).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attachments_directory_uses_other_name_if_first_is_taken() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\nattachments: note_files\n---\n![](note_files/a.png)",
+            "note_files" => {
+                "a.png" => "a",
+            },
+            "new_files" => {
+                "mine.txt" => "mine",
+            },
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "note.md", "new.md").await;
+        assert_eq!(
+            read_file(&dir, "new.md").await,
+            "---\nattachments: new.md_files\n---\n![](new.md_files/a.png)"
+        );
+        assert!(dir.join("new.md_files/a.png").exists());
+        assert!(dir.join("new_files/mine.txt").exists());
+    }
+
+    /// Renames `note.md`, whose attachments directory is `attachments`, and checks that the directory
+    /// keeps its name.
+    async fn assert_directory_keeps_its_name(dir: &TempTree<'_>, attachments: &str) {
+        let before = read_file(dir, "note.md").await;
+        move_doc(dir, "note.md", "new.md").await;
+        assert_eq!(read_file(dir, "new.md").await, before);
+        assert!(dir.join(attachments).join("a.png").exists());
+    }
+
+    #[tokio::test]
+    async fn attachments_directory_with_custom_name_keeps_it() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\nattachments: images\n---\n![](images/a.png)",
+            "images" => {
+                "a.png" => "a",
+            },
+        })
+        .await
+        .unwrap();
+        assert_directory_keeps_its_name(&dir, "images").await;
+    }
+
+    #[tokio::test]
+    async fn attachments_directory_keeps_its_name_if_all_new_names_are_taken() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\nattachments: note_files\n---\n![](note_files/a.png)",
+            "note_files" => {
+                "a.png" => "a",
+            },
+            "new_files" => {},
+            "new.md_files" => {},
+        })
+        .await
+        .unwrap();
+        assert_directory_keeps_its_name(&dir, "note_files").await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_moved_if_old_and_new_names_of_attachments_directory_are_taken() {
+        const NOTE: &str = "---\nattachments: note_files\n---\n![](note_files/a.png)";
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => NOTE,
+            "note_files" => {
+                "a.png" => "a",
+            },
+            "folder" => {
+                "new_files" => {},
+                "new.md_files" => {},
+                "note_files" => {},
+            },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        let result = doc.move_and_update_links("folder/new.md").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::FileAlreadyExists(_))),
+            "{result:?}"
+        );
+        assert_eq!(read_file(&dir, "note.md").await, NOTE);
+        assert!(dir.join("note_files/a.png").exists());
+    }
+
+    #[tokio::test]
+    async fn shared_attachments_directory_keeps_its_name() {
+        const NOTE: &str = "---\nattachments: note_files\n---\n![](note_files/a.png)";
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => NOTE,
+            "copy.md" => NOTE,
+            "note_files" => {
+                "a.png" => "a",
+            },
+        })
+        .await
+        .unwrap();
+        assert_directory_keeps_its_name(&dir, "note_files").await;
+        assert_eq!(read_file(&dir, "copy.md").await, NOTE);
+    }
+
+    #[tokio::test]
+    async fn attachments_directory_keeps_its_name_if_links_cannot_be_updated() {
+        for link in [
+            "<img src=\"note_files/a.png\">",
+            "![](note\\_files/a.png)",
+            "![](note_files/a.png) `note_files/a.png`",
+        ] {
+            let dir = TempTree::new(fs_tree! {
+                "note.md" => { format!("---\nattachments: note_files\n---\n{link}") },
+                "note_files" => {
+                    "a.png" => "a",
+                },
+            })
+            .await
+            .unwrap();
+            assert_directory_keeps_its_name(&dir, "note_files").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_changed_if_the_document_cannot_be_moved_after_updating_it() {
+        const NOTE: &str = "---\nattachments: images\n---\n[x](index.md) ![](images/a.png)";
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => NOTE,
+            "images" => {
+                "a.png" => "a",
+            },
+            "index.md" => "[x](note.md)",
+        })
+        .await
+        .unwrap();
+        // The directory cannot be moved into itself
+        let mut doc = open_doc(&dir, "note.md").await;
+        let result = doc.move_and_update_links("images/note.md").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::Io(_))),
+            "{result:?}"
+        );
+        assert_eq!(read_file(&dir, "note.md").await, NOTE);
+        assert_eq!(read_file(&dir, "index.md").await, "[x](note.md)");
     }
 
     #[tokio::test]

@@ -108,7 +108,10 @@ their targets are changed.
 - A wiki link means the file with exactly that path from the root of the collection, or
   else the only file whose path ends that way. If there are several, the link is listed,
   but left alone.
-- If a document cannot be changed, it is listed, and the others are still updated.
+- The attachments directory is renamed with the document if it was named after it. It
+  keeps its name if another document uses it too, or if something still needs the old
+  name, such as an HTML image in the document.
+- If another document cannot be changed, it is listed, and the others are still updated.
 
 A folder that is not in a collection counts as a collection of its own, so documents can
 only be moved to folders inside it. Use `init` in a parent folder to change that.
