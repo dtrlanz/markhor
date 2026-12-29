@@ -177,6 +177,15 @@ pub(super) async fn find(source: &Path) -> Result<Option<Sidecar>, AccessLibrary
     Ok(None)
 }
 
+/// The sidecar name for `new_source` that is formed in the same way as `sidecar` is for `source`.
+pub(super) fn corresponding_path(sidecar: &Path, source: &Path, new_source: &Path) -> PathBuf {
+    if sidecar == source.with_extension(SIDECAR_EXTENSION) {
+        new_source.with_extension(SIDECAR_EXTENSION)
+    } else {
+        new_source.with_added_extension(SIDECAR_EXTENSION)
+    }
+}
+
 /// Returns the path at which a new sidecar of `source` can be created.
 ///
 /// Fails if `source` already has a sidecar, even if `source` itself does not exist, because the

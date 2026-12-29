@@ -925,8 +925,14 @@ impl Document {
         let mut moves = vec![(old_path.clone(), new_path.clone())];
         let new_storage = match &self.storage {
             Storage::Sidecar { path, text } => {
-                let new_sidecar = sidecar::available_path(&new_path).await?;
-                moves.push((path.clone(), new_sidecar.clone()));
+                let new_sidecar = if is_case_change(&old_path, &new_path).await {
+                    sidecar::corresponding_path(path, &old_path, &new_path)
+                } else {
+                    sidecar::available_path(&new_path).await?
+                };
+                if new_sidecar != *path {
+                    moves.push((path.clone(), new_sidecar.clone()));
+                }
                 Storage::Sidecar {
                     path: new_sidecar,
                     text: *text,
@@ -950,8 +956,8 @@ impl Document {
                 moves.push((old_dir, attachments::absolute_dir(&new_path, dir)));
             }
         }
-        for (_, to) in &moves {
-            if fs::try_exists(to).await? {
+        for (from, to) in &moves {
+            if fs::try_exists(to).await? && !is_case_change(from, to).await {
                 return Err(AccessLibraryError::FileAlreadyExists(to.clone()));
             }
         }
@@ -1070,6 +1076,22 @@ pub(super) async fn check_new_document(path: &Path) -> Result<(), AccessLibraryE
 /// Fails unless there is a name available for the attachments directory of a new document at `path`.
 pub(super) async fn check_new_attachments(path: &Path) -> Result<(), AccessLibraryError> {
     attachments::check_available(path).await
+}
+
+/// Whether renaming `from` to `to` only changes the case of its name, in a file system where both
+/// names mean the same file. In that case, `to` exists although nothing else has that name.
+async fn is_case_change(from: &Path, to: &Path) -> bool {
+    let lowercase = |path: &Path| path.to_string_lossy().to_lowercase();
+    if from == to || lowercase(from) != lowercase(to) {
+        return false;
+    }
+    if fs::symlink_metadata(to).await.is_ok_and(|m| m.is_symlink()) {
+        return false;
+    }
+    match (fs::canonicalize(from).await, fs::canonicalize(to).await) {
+        (Ok(from), Ok(to)) => from == to,
+        _ => false,
+    }
 }
 
 /// Renames files and directories, given as pairs of old and new paths. If one of them fails, undoes
@@ -4298,6 +4320,70 @@ text"
                 "{name}: {result:?}"
             );
         }
+    }
+
+    // On Windows, the new name appears to be taken by the document itself
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rename_can_change_only_the_case() {
+        for (to, expected) in [
+            ("Scan.pdf", ["Scan.md", "Scan.pdf", "scan_files/a.png"]),
+            ("scan.PDF", ["scan.PDF", "scan.md", "scan_files/a.png"]),
+        ] {
+            let dir = TempTree::new(fs_tree! {
+                "scan.pdf" => "%PDF",
+                "scan.md" => SCAN_SIDECAR,
+                "scan_files" => {
+                    "a.png" => "a",
+                },
+            })
+            .await
+            .unwrap();
+            let doc = move_doc(&dir, "scan.pdf", to).await.unwrap();
+            assert_eq!(all_files(&dir), expected);
+            assert_eq!(doc.path(), Path::new(to));
+            assert_eq!(read_text(&doc).await.as_deref(), Some("text"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn changing_the_case_keeps_second_sidecar_name() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.pdf" => "%PDF",
+            "scan.md" => "my note",
+            "scan.pdf.md" => "---\nsidecar_for: pdf\ntext: sidecar\n---\ntext",
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "scan.pdf", "Scan.pdf").await.unwrap();
+        assert_eq!(all_files(&dir), ["Scan.pdf", "Scan.pdf.md", "scan.md"]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn changing_the_case_keeps_the_cache() {
+        let dir = TempTree::new(fs_tree! {
+            COLLECTION_CONFIG_DIR => {
+                CACHE_DIR => {
+                    "note.md" => {
+                        "chunks.json" => "cached",
+                    },
+                },
+            },
+            "note.md" => "text",
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "note.md", "Note.md").await.unwrap();
+        assert_eq!(
+            all_files(&dir),
+            [
+                format!("{COLLECTION_CONFIG_DIR}/{CACHE_DIR}/Note.md/chunks.json"),
+                "Note.md".to_string()
+            ]
+        );
     }
 
     #[tokio::test]

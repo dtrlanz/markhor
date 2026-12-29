@@ -22,7 +22,7 @@ fn chunk_cache_path(cache_dir: &Path, chunker_alias: &str) -> PathBuf {
 
 /// Moves a cache directory, if it exists. Replaces any cache left behind at the destination.
 async fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::try_exists(to).await? {
+    if fs::try_exists(to).await? && !super::is_case_change(from, to).await {
         fs::remove_dir_all(to).await?;
     }
     if fs::try_exists(from).await? {
