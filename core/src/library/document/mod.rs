@@ -10,13 +10,13 @@ use std::{
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, error, info, instrument, warn};
 
 use crate::{
     chunking::{Chunker, ChunkerError},
     extension::{Comp, Id},
     library::{
-        AccessLibraryError, Collection, HashValue, Tag,
+        AccessLibraryError, Collection, Folder, HashValue, ReadEntry, Tag,
         document::{cache::Cache, sidecar::SidecarMetadata, text::TextData},
     },
     permissions::{Permission, Restricted, normalize, permission_by_name},
@@ -817,8 +817,17 @@ impl Document {
         Ok(fields)
     }
 
+    /// Absolute path to the file holding the metadata of this document, if that is not the source
+    /// file itself.
+    pub fn sidecar_path(&self) -> Option<&Path> {
+        match &self.storage {
+            Storage::Sidecar { path, .. } => Some(path),
+            Storage::FrontMatter | Storage::None => None,
+        }
+    }
+
     /// Absolute path to the directory holding the attachments of this document, if it has any.
-    pub(crate) fn attachments_dir(&self) -> Option<PathBuf> {
+    pub fn attachments_dir(&self) -> Option<PathBuf> {
         let dir = self.metadata.attachments.as_deref()?;
         Some(attachments::absolute_dir(&self.absolute_path, dir))
     }
@@ -869,6 +878,113 @@ impl Document {
         write_new_file(&path, data).await?;
         let parent = self.absolute_path.parent().unwrap();
         Ok(path.strip_prefix(parent).unwrap().to_path_buf())
+    }
+
+    /// Moves or renames the document, so that its path becomes `path`.
+    ///
+    /// Like [`Self::path`], `path` is relative to the collection, not to the document's current
+    /// folder. It includes the file name, whose extension must stay the same. The folder must exist.
+    ///
+    /// This takes along the sidecar, the attachments directory and the cache. The directory keeps its
+    /// name, so links to the attachments stay valid. Other relative links, in this document or to it,
+    /// are not updated. Unsaved changes stay unsaved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` is outside of the collection, if any of the names is taken at the
+    /// destination, or if another document uses the same attachments directory and that would have to
+    /// move. In case of an error, the document stays where it was.
+    #[instrument(skip(self, path), fields(from = %self.path().display(), to = %path.as_ref().display()), err(level = "debug"))]
+    pub async fn move_to(&mut self, path: impl AsRef<Path>) -> Result<(), AccessLibraryError> {
+        let path = path.as_ref();
+        let old_path = self.absolute_path.clone();
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(AccessLibraryError::InvalidDocumentName(path.to_path_buf()));
+        };
+        if !name.to_str().is_some_and(attachments::is_valid_name) {
+            return Err(AccessLibraryError::InvalidDocumentName(path.to_path_buf()));
+        }
+        let folder = self.collection.folder(parent).await?;
+        let new_path = self.collection.path().join(folder.path()).join(name);
+        let extension = |path: &Path| path.extension().map(OsStr::to_ascii_lowercase);
+        if extension(&old_path) != extension(&new_path) {
+            return Err(AccessLibraryError::ExtensionChanged {
+                from: old_path,
+                to: new_path,
+            });
+        }
+
+        // Go by what is on disk, since that is what will be moved
+        let (metadata, storage) = resolve_metadata(&old_path).await?;
+        if storage != self.storage || metadata.attachments != self.metadata.attachments {
+            return Err(AccessLibraryError::ChangedOnDisk(old_path));
+        }
+
+        let mut moves = vec![(old_path.clone(), new_path.clone())];
+        let new_storage = match &self.storage {
+            Storage::Sidecar { path, text } => {
+                let new_sidecar = sidecar::available_path(&new_path).await?;
+                moves.push((path.clone(), new_sidecar.clone()));
+                Storage::Sidecar {
+                    path: new_sidecar,
+                    text: *text,
+                }
+            }
+            Storage::None => {
+                if let Some(orphan) = sidecar::find(&new_path).await? {
+                    // The document would take on its metadata
+                    return Err(AccessLibraryError::FileAlreadyExists(orphan.path));
+                }
+                Storage::None
+            }
+            Storage::FrontMatter => Storage::FrontMatter,
+        };
+        if let Some(dir) = &self.metadata.attachments
+            && old_path.parent() != new_path.parent()
+        {
+            let old_dir = attachments::absolute_dir(&old_path, dir);
+            if fs::try_exists(&old_dir).await? {
+                self.check_attachments_not_shared(&old_dir).await?;
+                moves.push((old_dir, attachments::absolute_dir(&new_path, dir)));
+            }
+        }
+        for (_, to) in &moves {
+            if fs::try_exists(to).await? {
+                return Err(AccessLibraryError::FileAlreadyExists(to.clone()));
+            }
+        }
+
+        rename_all(&moves).await?;
+        self.absolute_path = new_path;
+        self.storage = new_storage;
+        self.metadata_hash = OnceLock::new();
+        self.cache
+            .move_to(&self.absolute_path, &self.collection)
+            .await;
+        Ok(())
+    }
+
+    /// Fails if another document in the same folder or in a parent folder has attachments in `dir`.
+    async fn check_attachments_not_shared(&self, dir: &Path) -> Result<(), AccessLibraryError> {
+        let root = self.collection.path();
+        let folders = self.absolute_path.ancestors().skip(1);
+        for path in folders.take_while(|path| path.starts_with(root)) {
+            let mut entries = Folder::new(path.to_path_buf(), self.collection.clone())
+                .read()
+                .await?;
+            // Documents come first
+            while let Some(ReadEntry::Document(other)) = entries.next_entry().await? {
+                if other.absolute_path != self.absolute_path
+                    && other.attachments_dir().is_some_and(|d| d.starts_with(dir))
+                {
+                    return Err(AccessLibraryError::AttachmentsShared {
+                        path: dir.to_path_buf(),
+                        other: other.absolute_path,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Removes the document, its sidecar, and the given attachments, as left by a failed
@@ -952,6 +1068,29 @@ pub(super) async fn check_new_document(path: &Path) -> Result<(), AccessLibraryE
 /// Fails unless there is a name available for the attachments directory of a new document at `path`.
 pub(super) async fn check_new_attachments(path: &Path) -> Result<(), AccessLibraryError> {
     attachments::check_available(path).await
+}
+
+/// Renames files and directories, given as pairs of old and new paths. If one of them fails, undoes
+/// those before it.
+async fn rename_all(moves: &[(PathBuf, PathBuf)]) -> Result<(), std::io::Error> {
+    for (idx, (from, to)) in moves.iter().enumerate() {
+        let mut result = Ok(());
+        if let Some(parent) = to.parent() {
+            result = fs::create_dir_all(parent).await;
+        }
+        if result.is_ok() {
+            result = fs::rename(from, to).await;
+        }
+        if let Err(e) = result {
+            for (from, to) in moves[..idx].iter().rev() {
+                if let Err(e) = fs::rename(to, from).await {
+                    error!("Could not move {to:?} back to {from:?}: {e}");
+                }
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Writes a file that must not exist yet. Leaves nothing behind on failure.
@@ -3951,5 +4090,346 @@ text"
         doc.discard(&[image]).await;
         assert!(!dir.join("foo_files/img.png").exists());
         assert_eq!(read_file(&dir, "foo_files/other.png").await, "theirs");
+    }
+
+    // Moving
+
+    const SCAN_SIDECAR: &str =
+        "---\nsidecar_for: pdf\ntext: sidecar\nattachments: scan_files\n---\ntext";
+
+    async fn move_doc(
+        dir: &TempTree<'_>,
+        from: &str,
+        to: &str,
+    ) -> Result<Document, AccessLibraryError> {
+        let mut doc = open_doc(dir, from).await;
+        doc.move_to(to).await?;
+        Ok(doc)
+    }
+
+    /// The paths of all files, relative to `dir` and sorted.
+    fn all_files(dir: &TempTree<'_>) -> Vec<String> {
+        fn visit(path: &Path, root: &Path, files: &mut Vec<String>) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, root, files);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap();
+                    files.push(rel.to_str().unwrap().replace('\\', "/"));
+                }
+            }
+        }
+        let root = dir.join("");
+        let mut files = Vec::new();
+        visit(&root, &root, &mut files);
+        files.sort();
+        files
+    }
+
+    #[tokio::test]
+    async fn move_takes_along_sidecar_and_attachments() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.pdf" => "%PDF",
+            "scan.md" => SCAN_SIDECAR,
+            "scan_files" => {
+                "a.png" => "a",
+            },
+            "other.md" => "other",
+            "folder" => {},
+        })
+        .await
+        .unwrap();
+        let doc = move_doc(&dir, "scan.pdf", "folder/scan.pdf").await.unwrap();
+
+        assert_eq!(
+            all_files(&dir),
+            [
+                "folder/scan.md",
+                "folder/scan.pdf",
+                "folder/scan_files/a.png",
+                "other.md"
+            ]
+        );
+        assert_eq!(read_file(&dir, "folder/scan.md").await, SCAN_SIDECAR);
+        assert_eq!(doc.path(), Path::new("folder").join("scan.pdf"));
+        assert_eq!(read_text(&doc).await.as_deref(), Some("text"));
+    }
+
+    #[tokio::test]
+    async fn rename_keeps_name_of_attachments_directory() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.pdf" => "%PDF",
+            "scan.md" => SCAN_SIDECAR,
+            "scan_files" => {
+                "a.png" => "a",
+            },
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "scan.pdf", "report.pdf").await.unwrap();
+
+        assert_eq!(
+            all_files(&dir),
+            ["report.md", "report.pdf", "scan_files/a.png"]
+        );
+        assert_eq!(read_file(&dir, "report.md").await, SCAN_SIDECAR);
+    }
+
+    #[tokio::test]
+    async fn move_uses_other_sidecar_name_if_first_is_taken() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.pdf" => "%PDF",
+            "scan.md" => "---\nsidecar_for: pdf\ntext: sidecar\n---\ntext",
+            "folder" => {
+                "scan.md" => "my note",
+            },
+        })
+        .await
+        .unwrap();
+        let doc = move_doc(&dir, "scan.pdf", "folder/scan.pdf").await.unwrap();
+        assert_eq!(read_file(&dir, "folder/scan.md").await, "my note");
+        assert_eq!(read_text(&doc).await.as_deref(), Some("text"));
+        assert_eq!(
+            all_files(&dir),
+            ["folder/scan.md", "folder/scan.pdf", "folder/scan.pdf.md"]
+        );
+    }
+
+    #[tokio::test]
+    async fn move_changes_nothing_if_a_name_is_taken() {
+        for taken in ["folder/scan.pdf", "folder/scan_files"] {
+            let dir = TempTree::new(fs_tree! {
+                "scan.pdf" => "%PDF",
+                "scan.md" => SCAN_SIDECAR,
+                "scan_files" => {
+                    "a.png" => "a",
+                },
+                "folder" => {},
+            })
+            .await
+            .unwrap();
+            write_file(&dir, taken, "theirs").await;
+            let before = all_files(&dir);
+
+            let result = move_doc(&dir, "scan.pdf", "folder/scan.pdf").await;
+            assert!(
+                matches!(result, Err(AccessLibraryError::FileAlreadyExists(_))),
+                "{taken}: {result:?}"
+            );
+            assert_eq!(all_files(&dir), before);
+            assert_eq!(read_file(&dir, taken).await, "theirs");
+        }
+    }
+
+    #[tokio::test]
+    async fn move_does_not_adopt_a_leftover_sidecar() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.pdf" => "%PDF",
+            "folder" => {
+                "scan.md" => "---\nsidecar_for: pdf\ntext: sidecar\n---\nother text",
+            },
+        })
+        .await
+        .unwrap();
+        let result = move_doc(&dir, "scan.pdf", "folder/scan.pdf").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::FileAlreadyExists(_))),
+            "{result:?}"
+        );
+        assert!(dir.join("scan.pdf").exists());
+    }
+
+    #[tokio::test]
+    async fn move_is_undone_if_it_fails_halfway() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.pdf" => "%PDF",
+            "scan.md" => SCAN_SIDECAR,
+            "scan_files" => {
+                "a.png" => "a",
+            },
+        })
+        .await
+        .unwrap();
+        // The directory cannot be moved into itself, but the two files can
+        let result = move_doc(&dir, "scan.pdf", "scan_files/scan.pdf").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::Io(_))),
+            "{result:?}"
+        );
+        assert_eq!(all_files(&dir), ["scan.md", "scan.pdf", "scan_files/a.png"]);
+    }
+
+    #[tokio::test]
+    async fn move_does_not_take_attachments_away_from_another_document() {
+        const NOTE: &str = "---\nattachments: note_files\n---\ntext";
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => NOTE,
+            "copy.md" => NOTE,
+            "note_files" => {
+                "a.png" => "a",
+            },
+            "folder" => {},
+        })
+        .await
+        .unwrap();
+        let result = move_doc(&dir, "copy.md", "folder/copy.md").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::AttachmentsShared { .. })),
+            "{result:?}"
+        );
+        // Renaming leaves the directory where it is
+        move_doc(&dir, "copy.md", "renamed.md").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn move_refuses_to_change_the_extension() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+        })
+        .await
+        .unwrap();
+        for name in ["note.txt", "note"] {
+            let result = move_doc(&dir, "note.md", name).await;
+            assert!(
+                matches!(result, Err(AccessLibraryError::ExtensionChanged { .. })),
+                "{name}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn move_destination_is_relative_to_the_collection() {
+        let dir = TempTree::new(fs_tree! {
+            "a" => {
+                "b" => {
+                    "note.md" => "text",
+                },
+            },
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "a/b/note.md").await;
+        for (to, expected) in [
+            ("top.md", "top.md"),
+            ("a/b/nested.md", "a/b/nested.md"),
+            ("a/b/../up.md", "a/up.md"),
+        ] {
+            doc.move_to(to).await.unwrap();
+            assert_eq!(all_files(&dir), [expected]);
+            assert_eq!(doc.path(), expected.split('/').collect::<PathBuf>());
+        }
+    }
+
+    #[tokio::test]
+    async fn move_refuses_to_leave_the_collection() {
+        let dir = TempTree::new(fs_tree! {
+            "collection" => {
+                COLLECTION_CONFIG_DIR => {},
+                "note.md" => "text",
+            },
+            "outside" => {},
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("collection")).await.unwrap();
+        let mut doc = collection.document("note.md").await.unwrap();
+        for to in [
+            PathBuf::from("../outside/note.md"),
+            dir.join("outside/note.md"),
+        ] {
+            let result = doc.move_to(&to).await;
+            assert!(
+                matches!(result, Err(AccessLibraryError::NotInCollection(_))),
+                "{to:?}: {result:?}"
+            );
+        }
+        assert_eq!(all_files(&dir), ["collection/note.md"]);
+    }
+
+    #[tokio::test]
+    async fn move_does_not_create_folders() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+        })
+        .await
+        .unwrap();
+        let result = move_doc(&dir, "note.md", "typo/note.md").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::DirectoryNotFound(_))),
+            "{result:?}"
+        );
+        assert_eq!(all_files(&dir), ["note.md"]);
+        assert!(!dir.join("typo").exists());
+    }
+
+    #[tokio::test]
+    async fn move_does_not_replace_a_folder() {
+        let dir = TempTree::new(fs_tree! {
+            "LICENSE" => "text",
+            "folder" => {},
+        })
+        .await
+        .unwrap();
+        let result = move_doc(&dir, "LICENSE", "folder").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::FileAlreadyExists(_))),
+            "{result:?}"
+        );
+        assert_eq!(all_files(&dir), ["LICENSE"]);
+    }
+
+    #[tokio::test]
+    async fn unsaved_changes_are_saved_in_the_new_place() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "old",
+        })
+        .await
+        .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        replace_text(&mut doc, "new").await;
+        doc.move_to("renamed.md").await.unwrap();
+        assert_eq!(read_file(&dir, "renamed.md").await, "old");
+        doc.save(OnTextConflict::Fail).await.unwrap();
+        assert_eq!(read_file(&dir, "renamed.md").await, "new");
+        assert_eq!(all_files(&dir), ["renamed.md"]);
+    }
+
+    #[tokio::test]
+    async fn move_takes_along_cache() {
+        let dir = TempTree::new(fs_tree! {
+            COLLECTION_CONFIG_DIR => {
+                CACHE_DIR => {
+                    "folder" => {
+                        "note.md" => {
+                            "stale.json" => "left by an earlier note.md",
+                        },
+                    },
+                },
+            },
+            "note.md" => "hello world",
+            "folder" => {},
+        })
+        .await
+        .unwrap();
+        let chunker: Comp<dyn Chunker> = TryIntoComp(FixedSizeChunkerExtension::new(5))
+            .try_into()
+            .unwrap();
+        let mut doc = open_doc(&dir, "note.md").await;
+        doc.chunked_text(&chunker).await.unwrap();
+        doc.save(OnTextConflict::Fail).await.unwrap();
+
+        doc.move_to("folder/note.md").await.unwrap();
+        // Must not write to the old place
+        doc.save(OnTextConflict::Fail).await.unwrap();
+
+        let alias = Id::<dyn Chunker>::from(&chunker).lossy_alias();
+        assert_eq!(
+            all_files(&dir),
+            [
+                format!("{COLLECTION_CONFIG_DIR}/{CACHE_DIR}/folder/note.md/{alias}.json"),
+                "folder/note.md".to_string()
+            ]
+        );
     }
 }

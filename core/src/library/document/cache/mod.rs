@@ -5,6 +5,7 @@ use std::{
 };
 
 use tokio::fs;
+use tracing::warn;
 
 use crate::{
     chunking::Chunker,
@@ -17,6 +18,20 @@ mod chunks;
 
 fn chunk_cache_path(cache_dir: &Path, chunker_alias: &str) -> PathBuf {
     cache_dir.join(format!("{}.json", chunker_alias))
+}
+
+/// Moves a cache directory, if it exists. Replaces any cache left behind at the destination.
+async fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::try_exists(to).await? {
+        fs::remove_dir_all(to).await?;
+    }
+    if fs::try_exists(from).await? {
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::rename(from, to).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +60,26 @@ impl Cache {
             None
         };
         Cache::with_cache_dir(cache_dir)
+    }
+
+    /// Moves the cache along with its document, which is now at `doc_path`. If this fails, the cache
+    /// will have to be rebuilt.
+    pub async fn move_to(&mut self, doc_path: &Path, collection: &Collection) {
+        let old_dir = self.cache_dir.take();
+        self.cache_dir = Cache::new(doc_path, collection).await.cache_dir;
+
+        if let (Some(old), Some(new)) = (&old_dir, &self.cache_dir)
+            && let Err(e) = move_dir(old, new).await
+        {
+            warn!("Could not move cache from {old:?} to {new:?}: {e}");
+        }
+        for (path, _) in self.chunks.values_mut() {
+            let file_name = path.as_deref().and_then(Path::file_name);
+            *path = match (&self.cache_dir, file_name) {
+                (Some(dir), Some(file_name)) => Some(dir.join(file_name)),
+                _ => None,
+            };
+        }
     }
 
     fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {

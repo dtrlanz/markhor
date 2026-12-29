@@ -69,6 +69,10 @@ fn candidates(source: &Path) -> Vec<PathBuf> {
     ];
     // Both are the same if the source has no extension
     candidates.dedup();
+    // `foo.pdf.md` belongs to `foo.pdf`, so it cannot be used for `foo.pdf.pdf`
+    let extension = source.extension().and_then(OsStr::to_str);
+    let extension = extension.unwrap_or_default();
+    candidates.retain(|path| is_same_source(&source_path(path, extension), source));
     candidates
 }
 
@@ -200,6 +204,15 @@ mod tests {
             [Path::new("dir/foo.md"), Path::new("dir/foo.docx.md")]
         );
         assert_eq!(candidates(Path::new("LICENSE")), [Path::new("LICENSE.md")]);
+    }
+
+    #[test]
+    fn candidates_do_not_belong_to_another_source() {
+        // `foo.pdf.md` would be the sidecar of `foo.pdf`
+        assert_eq!(
+            candidates(Path::new("foo.pdf.pdf")),
+            [Path::new("foo.pdf.pdf.md")]
+        );
     }
 
     #[test]

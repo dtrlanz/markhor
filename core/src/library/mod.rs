@@ -77,6 +77,15 @@ pub enum AccessLibraryError {
     #[error("Attachment name {0:?} is not a plain file name")]
     InvalidAttachmentName(String),
 
+    #[error("Attachments in {path} are also used by {other}")]
+    AttachmentsShared { path: PathBuf, other: PathBuf },
+
+    #[error("{0} does not end in a valid document name")]
+    InvalidDocumentName(PathBuf),
+
+    #[error("Cannot move {from} to {to} because the file extension would change")]
+    ExtensionChanged { from: PathBuf, to: PathBuf },
+
     #[error("Cannot create a separate metadata file for {0}: {1}")]
     SidecarNotSupported(PathBuf, &'static str),
 
