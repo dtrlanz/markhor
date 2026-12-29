@@ -2,12 +2,15 @@
 //!
 //! This covers links and images in Markdown syntax, and wiki links. HTML is not searched.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
 use percent_encoding::percent_decode_str;
 use tokio::fs;
 
-use super::{Document, Storage, TextLocation};
+use super::{Document, Storage, TextLocation, text::blank_markers};
 use crate::{
     library::AccessLibraryError,
     markdown::{Link, ToMarkdown, WITH_MILESTONES},
@@ -109,7 +112,7 @@ impl Document {
             let Some(path) = resolve(self.collection.path(), self.path(), &link.target) else {
                 continue;
             };
-            if !fs::try_exists(&path).await? && !fs::try_exists(with_md(&path)).await? {
+            if !exists(&path).await? && !exists(&with_md(&path)).await? {
                 broken.push(link);
             }
         }
@@ -121,11 +124,11 @@ impl Document {
         if self.markdown_file().is_none() {
             return Ok(Vec::new());
         }
-        let text = self.text().await?;
-        let parts = text.parts();
-        Ok(parts
-            .flat_map(|part| part.content().to_markdown(WITH_MILESTONES).links())
-            .collect())
+        // References can be defined in another part, so search the text as a whole
+        let mut doc_parts = self.metadata.doc_parts.clone();
+        let text = self.text().await?.export(&mut doc_parts);
+        let text = blank_markers(&text.unwrap_or_default(), doc_parts.as_deref());
+        Ok(text.to_markdown(WITH_MILESTONES).links())
     }
 
     /// Absolute path to the file holding the text, if that is Markdown.
@@ -180,7 +183,7 @@ impl LinkTargets<'_> {
 /// within the collection at `root`. `None` if it does not lead to a file. Targets starting with `/`
 /// are relative to the collection.
 pub(super) fn resolve(root: &Path, source: &Path, target: &str) -> Option<PathBuf> {
-    let target = target.split('#').next().unwrap_or_default();
+    let target = split_suffix(target).0;
     if target.is_empty() || has_scheme(target) {
         return None;
     }
@@ -188,6 +191,27 @@ pub(super) fn resolve(root: &Path, source: &Path, target: &str) -> Option<PathBu
     match target.strip_prefix('/') {
         Some(target) => join(root, target),
         None => join(&root.join(source.parent()?), &target),
+    }
+}
+
+/// Splits the target of a Markdown link into the path and the rest, which is a query, a heading or
+/// both.
+pub(super) fn split_suffix(target: &str) -> (&str, &str) {
+    target.split_at(target.find(['?', '#']).unwrap_or(target.len()))
+}
+
+/// Whether there is a file at `path`, which does not have to be a valid path.
+async fn exists(path: &Path) -> Result<bool, std::io::Error> {
+    match fs::try_exists(path).await {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(false)
+        }
+        result => result,
     }
 }
 
@@ -449,5 +473,52 @@ mod tests {
         let broken = open_doc(&dir, "folder/note.md").await.broken_links().await;
         let targets: Vec<_> = broken.unwrap().into_iter().map(|l| l.target).collect();
         assert_eq!(targets, ["other.md", "/missing.md#heading"]);
+    }
+
+    #[tokio::test]
+    async fn reference_can_be_defined_in_another_part() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "---\ndoc_parts: page\n---\n<milestone unit=\"page\" n=\"1\"/>\n[a][n] [b][m]\n<milestone unit=\"page\" n=\"2\"/>\n\n[n]: note.md\n[m]: missing.md\n",
+            "note.md" => "text",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("")).await.unwrap();
+        let note = collection.document("note.md").await.unwrap();
+        let backlinks = note.backlinks().await.unwrap();
+        assert_eq!(backlinks.links.len(), 1);
+        let doc = collection.document("doc.md").await.unwrap();
+        let broken = doc.broken_links().await.unwrap();
+        let broken: Vec<_> = broken.iter().map(|link| &*link.target).collect();
+        assert_eq!(broken, ["missing.md"]);
+    }
+
+    #[tokio::test]
+    async fn query_is_not_part_of_the_file_name() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "[a](note.md?x=y) [b](note.md?x#h) [c](missing.md?x)",
+            "note.md" => "text",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("")).await.unwrap();
+        let note = collection.document("note.md").await.unwrap();
+        assert_eq!(note.backlinks().await.unwrap().links.len(), 2);
+        let doc = collection.document("doc.md").await.unwrap();
+        let broken = doc.broken_links().await.unwrap();
+        let broken: Vec<_> = broken.iter().map(|link| &*link.target).collect();
+        assert_eq!(broken, ["missing.md?x"]);
+    }
+
+    #[tokio::test]
+    async fn links_with_characters_that_file_names_cannot_have_are_broken() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "[a](what%3F*.md) [b](a%00b.md)",
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("")).await.unwrap();
+        let doc = collection.document("doc.md").await.unwrap();
+        assert_eq!(doc.broken_links().await.unwrap().len(), 2);
     }
 }

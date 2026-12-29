@@ -213,7 +213,7 @@ pub struct Read {
     /// Directories to leave out, because a document read so far, or one in a parent folder, keeps
     /// its attachments there.
     attachments: HashSet<PathBuf>,
-    /// Absolute paths of files left out because they could not be opened.
+    /// Absolute paths of files and folders left out because they could not be opened.
     skipped: Vec<PathBuf>,
 }
 
@@ -255,8 +255,13 @@ impl Read {
         }
         while let Some(path) = self.folders.pop() {
             if !self.attachments.contains(&path) {
-                let folder = open_folder(path, self.collection.clone()).await?;
-                return Ok(Some(ReadEntry::Folder(folder)));
+                match open_folder(path.clone(), self.collection.clone()).await {
+                    Ok(folder) => return Ok(Some(ReadEntry::Folder(folder))),
+                    Err(e) => {
+                        error!("Skipping {}: {e}", path.display());
+                        self.skipped.push(path);
+                    }
+                }
             }
         }
         Ok(None)
@@ -284,7 +289,7 @@ pub struct ReadRecursive {
 }
 
 impl ReadRecursive {
-    /// Absolute paths of the files left out so far because they could not be opened.
+    /// Absolute paths of the files and folders left out so far because they could not be opened.
     pub(super) fn skipped(&self) -> &[PathBuf] {
         &self.skipped
     }
@@ -296,8 +301,13 @@ impl ReadRecursive {
                     ReadEntry::Folder(folder) => {
                         // A document's attachments can be more than one level below it
                         let attachments = read.attachments.clone();
-                        let read = folder.read_except(attachments).await?;
-                        self.vec.push(read);
+                        match folder.read_except(attachments).await {
+                            Ok(read) => self.vec.push(read),
+                            Err(e) => {
+                                error!("Skipping {}: {e}", folder.absolute_path.display());
+                                self.skipped.push(folder.absolute_path);
+                            }
+                        }
                     }
                     ReadEntry::Document(document) => {
                         return Ok(Some(document));

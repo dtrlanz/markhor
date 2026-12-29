@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1220,6 +1223,29 @@ async fn rename_all(moves: &[(PathBuf, PathBuf)]) -> Result<(), std::io::Error> 
         }
     }
     Ok(())
+}
+
+/// Replaces the content of a file. If this fails, the file stays as it was.
+async fn replace_file(path: &Path, content: &str) -> Result<(), std::io::Error> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+
+    let path = fs::canonicalize(path).await?;
+    // Files that are protected from writing could be replaced on some platforms
+    drop(OpenOptions::new().write(true).open(&path).await?);
+    let permissions = fs::metadata(&path).await?.permissions();
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let new_file = path.with_file_name(format!(".markhor-{}-{count}.tmp", std::process::id()));
+    let mut result = fs::write(&new_file, content).await;
+    if result.is_ok() {
+        result = fs::set_permissions(&new_file, permissions).await;
+    }
+    if result.is_ok() {
+        result = fs::rename(&new_file, &path).await;
+    }
+    if result.is_err() {
+        let _ = fs::remove_file(&new_file).await;
+    }
+    result
 }
 
 /// Joins a metadata block, which can be empty, with the text after it.

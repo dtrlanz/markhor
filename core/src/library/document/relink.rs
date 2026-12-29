@@ -13,11 +13,13 @@ use std::{
 
 use serde_yaml_ng::Value;
 use tokio::fs;
-use tracing::error;
+use tracing::{error, warn};
 
 use super::{
     Document, MovePlan, front_matter,
-    links::{join, resolve, with_md},
+    links::{join, resolve, split_suffix, with_md},
+    replace_file,
+    text::blank_markers,
 };
 use crate::{
     library::{AccessLibraryError, COLLECTION_CONFIG_DIR, HashValue},
@@ -80,8 +82,9 @@ pub(super) struct FileEdits {
 }
 
 impl FileEdits {
+    /// If this fails, the file stays as it is.
     async fn apply(&self) -> Result<(), AccessLibraryError> {
-        fs::write(&self.path, self.new_content().await?).await?;
+        replace_file(&self.path, &self.new_content().await?).await?;
         Ok(())
     }
 
@@ -180,7 +183,7 @@ impl Document {
             Some(edits) => {
                 edits.apply().await?;
                 if let Err(e) = self.carry_out(plan).await {
-                    if let Err(e) = fs::write(&edits.path, &edits.content).await {
+                    if let Err(e) = replace_file(&edits.path, &edits.content).await {
                         error!("Could not undo the changes to {:?}: {e}", edits.path);
                     }
                     return Err(e);
@@ -354,7 +357,8 @@ impl Relinker<'_> {
         let mut replacements = Vec::new();
         let mut seen = HashSet::new();
 
-        for (link, range) in text.to_markdown(WITH_MILESTONES).links_with_ranges() {
+        let searchable = blank_markers(text, document.metadata.doc_parts.as_deref());
+        for (link, range) in searchable.to_markdown(WITH_MILESTONES).links_with_ranges() {
             // Several links can share one definition, as in `[a][x] [b][x]`
             if let Some(range) = &range
                 && !seen.insert(range.start)
@@ -517,7 +521,7 @@ impl Relinker<'_> {
         new_file: &Path,
         new_source: &Path,
     ) -> Vec<String> {
-        let (old_path, heading) = split_heading(old_target);
+        let (old_path, suffix) = split_suffix(old_target);
         let path = if old_path.starts_with('/') {
             let names = self.names_from_root(new_file);
             names.map(|names| format!("/{}", names.join("/")))
@@ -533,7 +537,7 @@ impl Relinker<'_> {
         let omits_extension = omits_extension(decoded.trim_end_matches('/'), old_file);
         with_extension_variants(path.into_iter().collect(), omits_extension)
             .into_iter()
-            .map(|path| encode(&path, in_angle_brackets) + slash + heading)
+            .map(|path| encode(&path, in_angle_brackets) + slash + suffix)
             .collect()
     }
 }
@@ -551,7 +555,7 @@ fn new_path(moves: &[(PathBuf, PathBuf)], path: &Path) -> PathBuf {
     moved.unwrap_or_else(|| path.to_path_buf())
 }
 
-/// Splits off the heading, including `#`.
+/// Splits off the heading of a wiki link, including `#`.
 fn split_heading(target: &str) -> (&str, &str) {
     target.split_at(target.find('#').unwrap_or(target.len()))
 }
@@ -628,12 +632,20 @@ pub(super) struct FileIndex {
 }
 
 impl FileIndex {
+    /// Leaves out folders that cannot be read.
     pub async fn read(root: &Path) -> Result<Self, std::io::Error> {
         let mut files = HashSet::new();
         let mut folders = HashSet::new();
         let mut unread = vec![root.to_path_buf()];
         while let Some(folder) = unread.pop() {
-            let mut entries = fs::read_dir(&folder).await?;
+            let mut entries = match fs::read_dir(&folder).await {
+                Ok(entries) => entries,
+                Err(e) if folder != root => {
+                    warn!("Skipping {}: {e}", folder.display());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             while let Some(entry) = entries.next_entry().await? {
                 if entry.file_name() == COLLECTION_CONFIG_DIR {
                     continue;
@@ -1405,6 +1417,114 @@ mod tests {
         assert_eq!(
             read_file(&dir, "collection/folder/note.md").await,
             "[x](../../outside.md)"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_is_kept() {
+        let dir = TempTree::new(fs_tree! {
+            "a.md" => "![](img/x.png?raw=true) [](index.md?a#b)",
+            "img" => {
+                "x.png" => "x",
+            },
+            "index.md" => "text",
+            "sub" => {},
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "a.md", "sub/a.md").await;
+        assert_eq!(
+            read_file(&dir, "sub/a.md").await,
+            "![](../img/x.png?raw=true) [](../index.md?a#b)"
+        );
+    }
+
+    #[tokio::test]
+    async fn files_are_replaced_as_a_whole() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "[x](index.md)",
+            "index.md" => "[x](note.md)",
+            "sub" => {},
+        })
+        .await
+        .unwrap();
+        // These show whether a file is overwritten, which could fail halfway
+        for name in ["note", "index"] {
+            let link = dir.join(format!("{name}.old"));
+            std::fs::hard_link(dir.join(format!("{name}.md")), link).unwrap();
+        }
+        move_doc(&dir, "note.md", "sub/note.md").await;
+        assert_eq!(read_file(&dir, "sub/note.md").await, "[x](../index.md)");
+        assert_eq!(read_file(&dir, "note.old").await, "[x](index.md)");
+        assert_eq!(read_file(&dir, "index.md").await, "[x](sub/note.md)");
+        assert_eq!(read_file(&dir, "index.old").await, "[x](note.md)");
+        let names = std::fs::read_dir(dir.join("")).unwrap();
+        // No temporary files are left
+        assert_eq!(names.count(), 4);
+    }
+
+    /// Forbids or allows everyone to list the files in `folder`.
+    fn set_readable(folder: &Path, readable: bool) {
+        #[cfg(windows)]
+        {
+            let args = match readable {
+                true => ["/remove:d", "*S-1-1-0"],
+                false => ["/deny", "*S-1-1-0:(RD)"],
+            };
+            let folder = std::path::absolute(folder).unwrap();
+            let folder = folder.to_str().unwrap().trim_start_matches(r"\\?\");
+            let output = std::process::Command::new("icacls")
+                .arg(folder)
+                .args(args)
+                .output();
+            assert!(output.unwrap().status.success());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if readable { 0o755 } else { 0o000 };
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_folders_are_reported_and_do_not_prevent_moving() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "index.md" => "[x](note.md)",
+            "private" => {
+                "a.md" => "text",
+            },
+        })
+        .await
+        .unwrap();
+        set_readable(&dir.join("private"), false);
+        // There is nothing to test for users who can read everything
+        let is_unreadable = std::fs::read_dir(dir.join("private")).is_err();
+        let mut doc = open_doc(&dir, "note.md").await;
+        let result = doc.move_and_update_links("new.md").await;
+        // So that it can be deleted
+        set_readable(&dir.join("private"), true);
+
+        let (changes, _) = result.unwrap();
+        if is_unreadable {
+            assert_eq!(changes.unreadable, [Path::new("private")]);
+        }
+        assert_eq!(read_file(&dir, "index.md").await, "[x](new.md)");
+    }
+
+    #[tokio::test]
+    async fn links_directly_after_part_markers_are_updated() {
+        let dir = TempTree::new(fs_tree! {
+            "doc.md" => "---\ndoc_parts: page\n---\n<milestone unit=\"page\" n=\"1\"/>\n[a](note.md)\n<milestone unit=\"page\" n=\"2\"/>\n[b][n] [[note]]\n\n[n]: note.md\n",
+            "note.md" => "text",
+        })
+        .await
+        .unwrap();
+        move_doc(&dir, "note.md", "new.md").await;
+        assert_eq!(
+            read_file(&dir, "doc.md").await,
+            "---\ndoc_parts: page\n---\n<milestone unit=\"page\" n=\"1\"/>\n[a](new.md)\n<milestone unit=\"page\" n=\"2\"/>\n[b][n] [[new]]\n\n[n]: new.md\n"
         );
     }
 }
