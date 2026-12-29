@@ -67,12 +67,16 @@ impl Folder {
             read_dir,
             folders: Vec::new(),
             attachments,
+            skipped: Vec::new(),
         })
     }
 
     pub async fn read_recursive(&self) -> Result<ReadRecursive, std::io::Error> {
         let read = self.read().await?;
-        Ok(ReadRecursive { vec: vec![read] })
+        Ok(ReadRecursive {
+            vec: vec![read],
+            skipped: Vec::new(),
+        })
     }
 
     /// Opens the specified directory as a collection folder.
@@ -209,6 +213,8 @@ pub struct Read {
     /// Directories to leave out, because a document read so far, or one in a parent folder, keeps
     /// its attachments there.
     attachments: HashSet<PathBuf>,
+    /// Absolute paths of files left out because they could not be opened.
+    skipped: Vec<PathBuf>,
 }
 
 impl Read {
@@ -241,7 +247,10 @@ impl Read {
                     }
                 }
                 // A bad file must not stop the listing of its siblings.
-                Err(e) => error!("Skipping {}: {e}", path.display()),
+                Err(e) => {
+                    error!("Skipping {}: {e}", path.display());
+                    self.skipped.push(path);
+                }
             }
         }
         while let Some(path) = self.folders.pop() {
@@ -271,9 +280,15 @@ pub enum ReadEntry {
 #[derive(Debug)]
 pub struct ReadRecursive {
     vec: Vec<Read>,
+    skipped: Vec<PathBuf>,
 }
 
 impl ReadRecursive {
+    /// Absolute paths of the files left out so far because they could not be opened.
+    pub(super) fn skipped(&self) -> &[PathBuf] {
+        &self.skipped
+    }
+
     pub async fn next_entry(&mut self) -> Result<Option<Document>, AccessLibraryError> {
         while let Some(read) = self.vec.last_mut() {
             match read.next_entry().await? {
@@ -289,6 +304,7 @@ impl ReadRecursive {
                     }
                 },
                 None => {
+                    self.skipped.append(&mut read.skipped);
                     self.vec.pop();
                 }
             }

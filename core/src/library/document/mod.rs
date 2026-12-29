@@ -26,8 +26,10 @@ mod attachments;
 mod cache;
 pub mod chunks;
 mod front_matter;
+mod links;
 mod sidecar;
 pub mod text;
+pub use links::{Backlink, Backlinks};
 pub use sidecar::TextLocation;
 pub use text::{Part, Text, TextMut};
 
@@ -819,7 +821,7 @@ impl Document {
 
     /// Absolute path to the file holding the metadata of this document, if that is not the source
     /// file itself.
-    pub fn sidecar_path(&self) -> Option<&Path> {
+    fn sidecar_path(&self) -> Option<&Path> {
         match &self.storage {
             Storage::Sidecar { path, .. } => Some(path),
             Storage::FrontMatter | Storage::None => None,
@@ -827,7 +829,7 @@ impl Document {
     }
 
     /// Absolute path to the directory holding the attachments of this document, if it has any.
-    pub fn attachments_dir(&self) -> Option<PathBuf> {
+    pub(super) fn attachments_dir(&self) -> Option<PathBuf> {
         let dir = self.metadata.attachments.as_deref()?;
         Some(attachments::absolute_dir(&self.absolute_path, dir))
     }

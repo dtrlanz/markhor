@@ -1,4 +1,4 @@
-use pulldown_cmark::{CowStr, Event, HeadingLevel, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CowStr, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd, html};
 use serde::Deserialize;
 use std::fmt::{Debug, Display};
 use std::ops::{Deref, Range};
@@ -128,11 +128,44 @@ impl<'a> Markdown<'a> {
         Parser::new_ext(self.content, self.options.md_options)
     }
 
+    /// The links and images in the text, including wiki links such as `[[target]]`.
+    pub fn links(&self) -> Vec<Link> {
+        let options = self.options.md_options | pulldown_cmark::Options::ENABLE_WIKILINKS;
+        Parser::new_ext(self.content, options)
+            .filter_map(|event| match event {
+                Event::Start(
+                    Tag::Link {
+                        link_type,
+                        dest_url,
+                        ..
+                    }
+                    | Tag::Image {
+                        link_type,
+                        dest_url,
+                        ..
+                    },
+                ) => Some(Link {
+                    target: dest_url.into_string(),
+                    is_wiki: matches!(link_type, LinkType::WikiLink { .. }),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn to_html(&self) -> String {
         let mut html_buf = String::new();
         html::push_html(&mut html_buf, self.parser());
         html_buf
     }
+}
+
+/// A link or image found by [`Markdown::links`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The target as written, but without escapes, titles and aliases.
+    pub target: String,
+    pub is_wiki: bool,
 }
 
 impl<'a> PartialEq for Markdown<'a> {
