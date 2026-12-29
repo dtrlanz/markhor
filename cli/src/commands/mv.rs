@@ -54,8 +54,12 @@ async fn move_doc(doc: &mut Document, to: &Path) -> Result<BrokenLinks, AccessLi
     let broken_before = doc.broken_links().await?;
     doc.move_to(to).await?;
 
-    let broken = backlinks.links.into_iter().filter(|b| !doc.is_target_of(b));
-    let mut incoming: Vec<_> = broken.map(|b| b.source).collect();
+    let mut incoming = Vec::new();
+    for backlink in backlinks.links {
+        if !doc.is_target_of(&backlink).await? {
+            incoming.push(backlink.source);
+        }
+    }
     incoming.dedup();
     let mut outgoing = Vec::new();
     for link in doc.broken_links().await? {

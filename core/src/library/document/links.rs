@@ -39,6 +39,7 @@ impl Document {
     /// This reads all documents of the collection as they are on disk. It does not check whether
     /// they require more permissions than this one.
     pub async fn backlinks(&self) -> Result<Backlinks, AccessLibraryError> {
+        let targets = self.link_targets().await?;
         let mut backlinks = Backlinks::default();
         let mut documents = self.collection.root().read_recursive().await?;
         while let Some(other) = documents.next_entry().await? {
@@ -57,7 +58,7 @@ impl Document {
                         source: source.clone(),
                         link,
                     })
-                    .filter(|backlink| self.is_target_of(backlink)),
+                    .filter(|backlink| targets.contain(backlink)),
             );
         }
         let root = self.collection.path();
@@ -73,23 +74,34 @@ impl Document {
     /// Whether `backlink` leads to this document or to one of its attachments.
     ///
     /// After [`Self::move_to`], this tells which of the earlier backlinks still work.
-    pub fn is_target_of(&self, backlink: &Backlink) -> bool {
-        let root = self.collection.path();
-        let target = &backlink.link.target;
-        let mut files = [Some(self.absolute_path.as_path()), self.sidecar_path()]
-            .into_iter()
-            .flatten();
-        if backlink.link.is_wiki {
-            return files
-                .any(|file| is_wiki_target(file.strip_prefix(root).unwrap_or(file), target));
+    pub async fn is_target_of(&self, backlink: &Backlink) -> Result<bool, AccessLibraryError> {
+        Ok(self.link_targets().await?.contain(backlink))
+    }
+
+    async fn link_targets(&self) -> Result<LinkTargets<'_>, AccessLibraryError> {
+        let mut files = vec![self.absolute_path.clone()];
+        files.extend(self.sidecar_path().map(Path::to_path_buf));
+        let attachments_dir = self.attachments_dir();
+        if let Some(dir) = &attachments_dir
+            && fs::try_exists(dir).await?
+        {
+            let mut dirs = vec![dir.clone()];
+            while let Some(dir) = dirs.pop() {
+                let mut entries = fs::read_dir(dir).await?;
+                while let Some(entry) = entries.next_entry().await? {
+                    if entry.file_type().await?.is_dir() {
+                        dirs.push(entry.path());
+                    } else {
+                        files.push(entry.path());
+                    }
+                }
+            }
         }
-        let Some(path) = resolve(root, &backlink.source, target) else {
-            return false;
-        };
-        files.any(|file| file == path || file == with_md(&path))
-            || self
-                .attachments_dir()
-                .is_some_and(|dir| path.starts_with(dir))
+        Ok(LinkTargets {
+            root: self.collection.path(),
+            files,
+            attachments_dir,
+        })
     }
 
     /// The links in this document that should lead to a file but do not.
@@ -120,6 +132,37 @@ impl Document {
     }
 }
 
+/// Everything that a link to a document can lead to.
+struct LinkTargets<'a> {
+    /// Absolute path of the collection.
+    root: &'a Path,
+    /// Absolute paths of the source, the sidecar and the attachments.
+    files: Vec<PathBuf>,
+    /// Links into this directory count even if the file is missing.
+    attachments_dir: Option<PathBuf>,
+}
+
+impl LinkTargets<'_> {
+    fn contain(&self, backlink: &Backlink) -> bool {
+        let Backlink { source, link } = backlink;
+        if link.is_wiki {
+            return self.files.iter().any(|file| {
+                let path = file.strip_prefix(self.root).unwrap_or(file);
+                is_wiki_target(path, source, &link.target)
+            });
+        }
+        let Some(path) = resolve(self.root, source, &link.target) else {
+            return false;
+        };
+        self.files.contains(&path)
+            || self.files.contains(&with_md(&path))
+            || self
+                .attachments_dir
+                .as_ref()
+                .is_some_and(|dir| path.starts_with(dir))
+    }
+}
+
 /// The absolute path that `target` leads to if used in the document at `source`, which is a path
 /// within the collection at `root`. `None` if it does not lead to a file. Targets starting with `/`
 /// are relative to the collection.
@@ -129,13 +172,16 @@ fn resolve(root: &Path, source: &Path, target: &str) -> Option<PathBuf> {
         return None;
     }
     let target = percent_decode_str(target).decode_utf8_lossy();
-    let mut path = root.to_path_buf();
-    if let Some(parent) = source.parent()
-        && !target.starts_with('/')
-    {
-        path.push(parent);
+    match target.strip_prefix('/') {
+        Some(target) => join(root, target),
+        None => join(&root.join(source.parent()?), &target),
     }
-    for component in Path::new(target.trim_start_matches('/')).components() {
+}
+
+/// Appends the relative path `target` to `folder`, resolving `.` and `..`.
+fn join(folder: &Path, target: &str) -> Option<PathBuf> {
+    let mut path = folder.to_path_buf();
+    for component in Path::new(target).components() {
         match component {
             Component::Normal(name) => path.push(name),
             Component::ParentDir => {
@@ -163,17 +209,23 @@ fn has_scheme(target: &str) -> bool {
     })
 }
 
-/// Whether a wiki link to `target` can mean the file at `path` within the collection. Such links
-/// give only the name, or the last part of the path, and leave out the extension of Markdown files.
-fn is_wiki_target(path: &Path, target: &str) -> bool {
+/// Whether a wiki link to `target` in the document at `source` can mean the file at `path`, both
+/// within the collection. Such links give only the name, or the last part of the path, and leave out
+/// the extension of Markdown files. If they start with `./` or `../`, they are relative to `source`.
+fn is_wiki_target(path: &Path, source: &Path, target: &str) -> bool {
     let target = target.split('#').next().unwrap_or_default().trim();
     let names = |path: &Path| -> Vec<String> {
         path.components()
             .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
             .collect()
     };
-    let target = Path::new(target.trim_start_matches('/'));
     let path = names(path);
+    if target.starts_with("./") || target.starts_with("../") {
+        let folder = source.parent().unwrap_or(Path::new(""));
+        return join(folder, target)
+            .is_some_and(|target| path == names(&target) || path == names(&with_md(&target)));
+    }
+    let target = Path::new(target.trim_start_matches('/'));
     !target.as_os_str().is_empty()
         && (path.ends_with(&names(target)) || path.ends_with(&names(&with_md(target))))
 }
@@ -301,6 +353,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wiki_links_to_attachments() {
+        let dir = TempTree::new(fs_tree! {
+            "scan.pdf" => "%PDF",
+            "scan.md" => SCAN_SIDECAR,
+            "scan_files" => {
+                "a.png" => "a",
+                "more" => {
+                    "b.png" => "b",
+                },
+            },
+            "other.png" => "not an attachment",
+            "index.md" => "![[a.png]] ![[scan_files/a.png]] ![[b.png]] ![[other.png]] ![[missing.png]]",
+        })
+        .await
+        .unwrap();
+        let expected = ["a.png", "scan_files/a.png", "b.png"]
+            .map(|target| ("index.md".to_string(), target.to_string()));
+        assert_eq!(backlinks(&open_doc(&dir, "scan.pdf").await).await, expected);
+    }
+
+    #[tokio::test]
+    async fn relative_wiki_links() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "text",
+            "beside.md" => "[[./note]]",
+            "folder" => {
+                "note.md" => "other",
+                "above.md" => "[[../Note#Heading]]",
+                "beside.md" => "[[./note]]",
+            },
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sources(&open_doc(&dir, "note.md").await).await,
+            ["beside.md", "folder/above.md"]
+        );
+        assert_eq!(
+            sources(&open_doc(&dir, "folder/note.md").await).await,
+            ["folder/beside.md"]
+        );
+    }
+
+    #[tokio::test]
     async fn unreadable_documents_are_listed() {
         let dir = TempTree::new(fs_tree! {
             "note.md" => "text",
@@ -329,8 +425,13 @@ mod tests {
         let mut doc = open_doc(dir, from).await;
         let backlinks = doc.backlinks().await.unwrap();
         doc.move_to(to).await.unwrap();
-        let broken = backlinks.links.into_iter().filter(|b| !doc.is_target_of(b));
-        broken.map(|b| b.link.target).collect()
+        let mut broken = Vec::new();
+        for backlink in backlinks.links {
+            if !doc.is_target_of(&backlink).await.unwrap() {
+                broken.push(backlink.link.target);
+            }
+        }
+        broken
     }
 
     #[tokio::test]
