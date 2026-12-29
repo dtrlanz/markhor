@@ -130,6 +130,14 @@ impl<'a> Markdown<'a> {
 
     /// The links and images in the text, including wiki links such as `[[target]]`.
     pub fn links(&self) -> Vec<Link> {
+        let links = self.links_with_ranges().into_iter();
+        links.map(|(link, _)| link).collect()
+    }
+
+    /// Like [`Self::links`], along with the position of the target in the text. This is `None` if the
+    /// target is written differently because of escapes. Reference links all have the position of
+    /// their shared definition.
+    pub(crate) fn links_with_ranges(&self) -> Vec<(Link, Option<Range<usize>>)> {
         let options = self.options.md_options | pulldown_cmark::Options::ENABLE_WIKILINKS;
         Parser::new_ext(self.content, options)
             .filter_map(|event| match event {
@@ -144,10 +152,22 @@ impl<'a> Markdown<'a> {
                         dest_url,
                         ..
                     },
-                ) => Some(Link {
-                    target: dest_url.into_string(),
-                    is_wiki: matches!(link_type, LinkType::WikiLink { .. }),
-                }),
+                ) => {
+                    let is_wiki = matches!(link_type, LinkType::WikiLink { .. });
+                    let target = match dest_url.strip_suffix('\\') {
+                        // In tables, `|` is escaped, as in `[[target\|text]]`
+                        Some(target) if is_wiki => target,
+                        _ => &dest_url,
+                    };
+                    // If nothing had to be unescaped, the parser returns a slice of the text
+                    let start =
+                        (target.as_ptr() as usize).checked_sub(self.content.as_ptr() as usize);
+                    let range = start
+                        .map(|start| start..start + target.len())
+                        .filter(|range| self.content.get(range.clone()) == Some(target));
+                    let target = target.to_string();
+                    Some((Link { target, is_wiki }, range))
+                }
                 _ => None,
             })
             .collect()

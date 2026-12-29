@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use percent_encoding::percent_decode_str;
 use tokio::fs;
 
-use super::Document;
+use super::{Document, Storage, TextLocation};
 use crate::{
     library::AccessLibraryError,
     markdown::{Link, ToMarkdown, WITH_MILESTONES},
@@ -123,12 +123,32 @@ impl Document {
         Ok(broken)
     }
 
+    /// The links in the text. If that is not Markdown, there are none.
     async fn links(&self) -> Result<Vec<Link>, AccessLibraryError> {
+        if self.markdown_file().is_none() {
+            return Ok(Vec::new());
+        }
         let text = self.text().await?;
         let parts = text.parts();
         Ok(parts
             .flat_map(|part| part.content().to_markdown(WITH_MILESTONES).links())
             .collect())
+    }
+
+    /// Absolute path to the file holding the text, if that is Markdown.
+    fn markdown_file(&self) -> Option<&Path> {
+        match &self.storage {
+            Storage::FrontMatter => Some(&self.absolute_path),
+            Storage::Sidecar {
+                path,
+                text: TextLocation::Sidecar,
+            } => Some(path),
+            Storage::Sidecar {
+                text: TextLocation::Source,
+                ..
+            }
+            | Storage::None => None,
+        }
     }
 }
 
@@ -282,6 +302,7 @@ mod tests {
             "code.md" => "`[x](<my note.md>)`",
             "web.md" => "<https://example.com/my%20note.md>",
             "unrelated.md" => "[x](angle.md)",
+            "not-markdown.txt" => "[x](<my note.md>)",
         })
         .await
         .unwrap();
@@ -308,12 +329,13 @@ mod tests {
             "embedded.md" => "![[notes/note.md]]",
             "name.md" => "[[note]]",
             "others.md" => "[[my note]] [[other/note]]",
+            "table.md" => "| a |\n|---|\n| [[note\\|text]] |",
         })
         .await
         .unwrap();
         assert_eq!(
             sources(&open_doc(&dir, "notes/note.md").await).await,
-            ["alias.md", "embedded.md", "name.md"]
+            ["alias.md", "embedded.md", "name.md", "table.md"]
         );
     }
 
