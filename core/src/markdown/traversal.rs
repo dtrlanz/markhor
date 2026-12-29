@@ -63,8 +63,8 @@ impl<'a> Traversal<'a> {
                     .map_or(false, |filter| filter(&xml_tag))
                 {
                     // convert relative range to absolute range
-                    let xml_range =
-                        (range.start + xml_rel_range.start)..(range.start + xml_rel_range.end);
+                    let start = range.start + offset;
+                    let xml_range = (start + xml_rel_range.start)..(start + xml_rel_range.end);
                     break (xml_range, xml_tag);
                 }
                 // Continue searching for next XML tag

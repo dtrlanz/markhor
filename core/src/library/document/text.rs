@@ -656,4 +656,22 @@ mod tests {
         let text = data.export(&mut None).unwrap();
         assert_eq!(parts(&import(&text)), [("1", "one"), ("2", "two")]);
     }
+
+    #[test]
+    fn parts_can_contain_html() {
+        for html in ["<table><tr><td>1</td></tr></table>", "a <b>c</b>", "<div>"] {
+            let data: TextData = [
+                PartData::new("1", html),
+                PartData::new("2", html),
+                PartData::new("3", "text"),
+            ]
+            .into_iter()
+            .collect();
+            let text = data.export(&mut None).unwrap();
+            assert_eq!(
+                parts(&import(&text)),
+                [("1", html), ("2", html), ("3", "text")]
+            );
+        }
+    }
 }

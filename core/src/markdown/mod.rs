@@ -582,6 +582,22 @@ And more."#;
     }
 
     #[test]
+    fn regions_after_other_tags() {
+        for before in [
+            "<table><tr><td>1</td></tr></table>\n",
+            "<div>\n",
+            "a <b>c</b> d\n",
+            "a <b>c</b> ",
+            "<!-- comment --> <br/>",
+        ] {
+            let text = format!("{before}<milestone unit=\"part\" n=\"1\"/>\nMore <i>text</i>.\n");
+            let md = text.to_markdown(WITH_MILESTONES);
+            let regions: Vec<_> = md.regions().map(|r| r.content().to_string()).collect();
+            assert_eq!(regions, ["\nMore <i>text</i>.\n"], "{text}");
+        }
+    }
+
+    #[test]
     fn metadata_some() {
         let text = r#"---
 title: Sample Document
