@@ -21,7 +21,11 @@ fn candidates(source: &Path) -> Vec<String> {
     let mut candidates: Vec<_> = names
         .into_iter()
         .flatten()
-        .map(|name| format!("{}{DIR_SUFFIX}", name.to_string_lossy()))
+        .map(|name| {
+            // Not allowed in the metadata, but some platforms allow them in file names
+            let name = name.to_string_lossy().replace(['\\', ':'], "_");
+            format!("{name}{DIR_SUFFIX}")
+        })
         .collect();
     // Both are the same if the source has no extension
     candidates.dedup();
@@ -107,11 +111,17 @@ pub(super) fn is_valid_dir(dir: &str) -> bool {
     !dir.is_empty() && dir.split('/').all(is_valid_name)
 }
 
-/// Whether `name` is a plain file name, which cannot lead to another directory.
+/// Whether `name` is a plain file name on all platforms, which cannot lead to another directory.
 pub(super) fn is_valid_name(name: &str) -> bool {
+    is_file_name(name) && !name.contains(['/', '\\', ':'])
+}
+
+/// Whether `name` is a plain file name on this platform.
+pub(super) fn is_file_name(name: &str) -> bool {
     let mut components = Path::new(name).components();
     let is_normal = matches!(components.next(), Some(Component::Normal(c)) if c == name);
-    is_normal && components.next().is_none() && !name.contains(['/', '\\', ':'])
+    // On Windows, `a:b` is a hidden part of the file `a`
+    is_normal && components.next().is_none() && !(cfg!(windows) && name.contains(':'))
 }
 
 /// The absolute path of `dir`, which must be valid, for the document at `source`.
@@ -149,5 +159,22 @@ mod tests {
         ] {
             assert!(!is_valid_dir(dir), "{dir}");
         }
+    }
+
+    #[test]
+    fn directory_names_are_valid_for_all_documents() {
+        for name in ["Notes: 2024.pdf", "Notes\\2024.pdf", "Notes: 2024"] {
+            // Backslashes separate folders on Windows
+            for dir in candidates(Path::new(name)) {
+                assert!(is_valid_dir(&dir), "{dir}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_names_can_contain_what_the_platform_allows() {
+        assert!(is_file_name("a: b.pdf"));
+        assert!(is_file_name("a\\b.pdf"));
     }
 }

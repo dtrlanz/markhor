@@ -218,6 +218,11 @@ pub struct Read {
 }
 
 impl Read {
+    /// Absolute paths of the files and folders left out so far because they could not be opened.
+    pub(super) fn skipped(&self) -> &[PathBuf] {
+        &self.skipped
+    }
+
     pub async fn next_entry(&mut self) -> Result<Option<ReadEntry>, AccessLibraryError> {
         while let Some(entry) = self.read_dir.next_entry().await? {
             let path = entry.path();

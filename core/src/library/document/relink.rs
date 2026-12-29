@@ -238,14 +238,14 @@ impl Document {
         edits: &FileEdits,
     ) -> bool {
         let old_dir = self.metadata.attachments.as_deref().unwrap_or_default();
-        let prefix = format!("{old_dir}/");
+        let prefix = format!("{old_dir}/").to_lowercase();
         // It may be used in ways that are not recognized as links, such as HTML
-        let count = |text: &str| text.matches(&prefix).count();
+        let count = |text: &str| decode(text).to_lowercase().matches(&prefix).count();
         let replaced = edits.replacements.iter();
         let updated: usize = replaced
             .map(|(range, _)| count(&edits.content[range.clone()]))
             .sum();
-        count(&edits.content) > updated || changes.manual.iter().any(|l| l.target.contains(&prefix))
+        count(&edits.content) > updated || changes.manual.iter().any(|l| count(&l.target) > 0)
     }
 
     async fn link_changes_of(&self, plan: &MovePlan) -> Result<LinkChanges, AccessLibraryError> {
@@ -621,6 +621,23 @@ fn encode(path: &str, in_angle_brackets: bool) -> String {
         }
     }
     encoded
+}
+
+/// Decodes what links in Markdown or HTML may have encoded.
+fn decode(text: &str) -> String {
+    let mut text = text.to_string();
+    for (entity, c) in [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ] {
+        text = text.replace(entity, c);
+    }
+    let decoded = percent_encoding::percent_decode_str(&text);
+    decoded.decode_utf8_lossy().into_owned()
 }
 
 /// The files of a collection, for finding out where links lead. All paths are absolute.
@@ -1437,6 +1454,30 @@ mod tests {
             read_file(&dir, "sub/a.md").await,
             "![](../img/x.png?raw=true) [](../index.md?a#b)"
         );
+    }
+
+    #[tokio::test]
+    async fn attachments_directory_keeps_its_name_if_html_has_it_in_another_form() {
+        for (name, link) in [
+            ("my scan", "my%20scan_files/a.png"),
+            ("a & b", "a &amp; b_files/a.png"),
+            ("a & b", "a%20&amp;%20b_files/a.png"),
+        ] {
+            let dir = TempTree::new(fs_tree! {}).await.unwrap();
+            let files = format!("{name}_files");
+            let note = format!("---\nattachments: {files}\n---\n<img src=\"{link}\">");
+            fs::write(dir.join(format!("{name}.md")), &note)
+                .await
+                .unwrap();
+            fs::create_dir(dir.join(&files)).await.unwrap();
+            fs::write(dir.join(&files).join("a.png"), "a")
+                .await
+                .unwrap();
+
+            move_doc(&dir, &format!("{name}.md"), "new.md").await;
+            assert_eq!(read_file(&dir, "new.md").await, note);
+            assert!(dir.join(&files).join("a.png").exists());
+        }
     }
 
     #[tokio::test]

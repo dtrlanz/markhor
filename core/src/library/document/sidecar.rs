@@ -62,7 +62,7 @@ pub(super) struct Sidecar {
 }
 
 /// The names a sidecar of `source` may have, in order of preference. There are at most two.
-fn candidates(source: &Path) -> Vec<PathBuf> {
+pub(super) fn candidates(source: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![
         source.with_extension(SIDECAR_EXTENSION),
         source.with_added_extension(SIDECAR_EXTENSION),

@@ -978,8 +978,15 @@ impl Document {
             }
             let is_same_folder = old_path.parent() == new_path.parent();
             let has_to_move = !is_same_folder || new_attachments.is_some();
-            if !has_to_move || !fs::try_exists(&old_dir).await? {
+            if !has_to_move {
                 new_attachments = None;
+            } else if !fs::try_exists(&old_dir).await? {
+                new_attachments = None;
+                // The document would claim a directory that is not its own
+                let new_dir = attachments::absolute_dir(&new_path, dir);
+                if !is_same_folder && fs::try_exists(&new_dir).await? {
+                    return Err(AccessLibraryError::FileAlreadyExists(new_dir));
+                }
             } else {
                 match self.check_attachments_not_shared(&old_dir).await {
                     Ok(()) => {
@@ -1019,7 +1026,7 @@ impl Document {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(AccessLibraryError::InvalidDocumentName(path.to_path_buf()));
         };
-        if !name.to_str().is_some_and(attachments::is_valid_name) {
+        if !name.to_str().is_some_and(attachments::is_file_name) {
             return Err(AccessLibraryError::InvalidDocumentName(path.to_path_buf()));
         }
         let folder = self.collection.folder(parent).await?;
@@ -1080,7 +1087,8 @@ impl Document {
         Ok(())
     }
 
-    /// Fails if another document in the same folder or in a parent folder has attachments in `dir`.
+    /// Fails if another document in the same folder or in a parent folder has attachments in `dir`,
+    /// or might have, because it cannot be opened.
     async fn check_attachments_not_shared(&self, dir: &Path) -> Result<(), AccessLibraryError> {
         let root = self.collection.path();
         let folders = self.absolute_path.ancestors().skip(1);
@@ -1096,6 +1104,14 @@ impl Document {
                     return Err(AccessLibraryError::AttachmentsShared {
                         path: dir.to_path_buf(),
                         other: other.absolute_path,
+                    });
+                }
+            }
+            for other in entries.skipped() {
+                if may_have_attachments_in(other, dir).await {
+                    return Err(AccessLibraryError::AttachmentsShared {
+                        path: dir.to_path_buf(),
+                        other: other.clone(),
                     });
                 }
             }
@@ -1223,6 +1239,29 @@ async fn rename_all(moves: &[(PathBuf, PathBuf)]) -> Result<(), std::io::Error> 
         }
     }
     Ok(())
+}
+
+/// Whether the document at `path`, which cannot be opened, may have attachments in `dir`. If in
+/// doubt, it does.
+async fn may_have_attachments_in(path: &Path, dir: &Path) -> bool {
+    let Some(name) = dir.file_name().map(|name| name.to_string_lossy()) else {
+        return false;
+    };
+    let mut files = sidecar::candidates(path);
+    if is_markdown(path) {
+        files.push(path.to_path_buf());
+    }
+    for file in files {
+        if fs::metadata(&file).await.is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        match fs::read(&file).await {
+            Ok(content) if !String::from_utf8_lossy(&content).contains(&*name) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// Replaces the content of a file. If this fails, the file stays as it was.
@@ -4812,5 +4851,61 @@ text"
             "theirs"
         );
         assert!(!dir.join("data.md").exists());
+    }
+
+    #[tokio::test]
+    async fn moving_does_not_claim_a_directory_for_missing_attachments() {
+        let dir = TempTree::new(fs_tree! {
+            "note.md" => "---\nattachments: note_files\n---\n",
+            "sub" => {
+                "note_files" => {
+                    "mine.md" => "mine",
+                },
+            },
+        })
+        .await
+        .unwrap();
+        let collection = Collection::open(dir.join("")).await.unwrap();
+        let mut doc = collection.document("note.md").await.unwrap();
+        let result = doc.move_to("sub/note.md").await;
+        assert!(
+            matches!(result, Err(AccessLibraryError::FileAlreadyExists(_))),
+            "{result:?}"
+        );
+        assert!(dir.join("note.md").exists());
+    }
+
+    #[tokio::test]
+    async fn moving_does_not_take_attachments_from_unreadable_documents() {
+        const NOTE: &str = "---\nattachments: note_files\n---\n";
+        const UNREADABLE: &str =
+            "---\nattachments: note_files\nrequired_permissions: [typo]\n---\n";
+        const UNREADABLE_SIDECAR: &str = "---\nsidecar_for: pdf\ntext: sidecar\nattachments: note_files\nrequired_permissions: [typo]\n---\n";
+        for (name, content) in [("copy.md", UNREADABLE), ("scan.md", UNREADABLE_SIDECAR)] {
+            let dir = TempTree::new(fs_tree! {
+                "note.md" => NOTE,
+                "scan.pdf" => "%PDF",
+                "unrelated.md" => "---\nrequired_permissions: [typo]\n---\n",
+                "note_files" => {
+                    "a.png" => "a",
+                },
+                "sub" => {},
+            })
+            .await
+            .unwrap();
+            fs::write(dir.join(name), content).await.unwrap();
+            let collection = Collection::open(dir.join("")).await.unwrap();
+            let mut doc = collection.document("note.md").await.unwrap();
+            let result = doc.move_to("sub/note.md").await;
+            assert!(
+                matches!(result, Err(AccessLibraryError::AttachmentsShared { .. })),
+                "{name}: {result:?}"
+            );
+
+            // The other unreadable document does not matter
+            fs::remove_file(dir.join(name)).await.unwrap();
+            doc.move_to("sub/note.md").await.unwrap();
+            assert!(dir.join("sub/note_files/a.png").exists());
+        }
     }
 }
