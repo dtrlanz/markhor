@@ -20,6 +20,7 @@ pub use document::{
     Backlinks,
     ChunkDocumentError,
     Document,
+    DocumentCopy,
     DocumentMetadata,
     LinkChanges,
     LinkUpdate,

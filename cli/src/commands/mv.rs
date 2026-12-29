@@ -1,11 +1,11 @@
 //! Moves or renames a document within its collection.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use markhor_core::library::{
-    AccessLibraryError, Folder, LinkChanges, LinkUpdate, ManualLinkReason,
+    AccessLibraryError, Document, Folder, LinkChanges, LinkUpdate, ManualLinkReason,
 };
 
 /// Move or rename a document, along with its metadata and attachments.
@@ -23,20 +23,8 @@ pub struct MoveArgs {
 }
 
 pub async fn run(args: MoveArgs) -> Result<()> {
-    let from = std::path::absolute(&args.from)?;
-    let to = std::path::absolute(&args.to)?;
-    let (Some(folder), Some(name)) = (from.parent(), from.file_name()) else {
-        bail!("{} is not a document", from.display());
-    };
-    let to = if to.is_dir() { to.join(name) } else { to };
-
-    let mut doc = Folder::open(folder)
-        .await
-        .with_context(|| format!("cannot open the folder of {}", from.display()))?
-        .document(name)
-        .await
-        .with_context(|| format!("cannot open {}", from.display()))?;
-    let cannot_move = || format!("cannot move {}", from.display());
+    let (mut doc, to) = open(&args.from, &args.to).await?;
+    let cannot_move = || format!("cannot move {}", args.from.display());
     let notes = if args.update_links {
         let (changes, failed) = doc
             .move_and_update_links(&to)
@@ -53,8 +41,27 @@ pub async fn run(args: MoveArgs) -> Result<()> {
     Ok(())
 }
 
+/// Opens the document at `from`. Also returns the absolute path to move or copy it to, given that `to`
+/// can be an existing folder.
+pub(super) async fn open(from: &Path, to: &Path) -> Result<(Document, PathBuf)> {
+    let from = std::path::absolute(from)?;
+    let to = std::path::absolute(to)?;
+    let (Some(folder), Some(name)) = (from.parent(), from.file_name()) else {
+        bail!("{} is not a document", from.display());
+    };
+    let to = if to.is_dir() { to.join(name) } else { to };
+
+    let doc = Folder::open(folder)
+        .await
+        .with_context(|| format!("cannot open the folder of {}", from.display()))?
+        .document(name)
+        .await
+        .with_context(|| format!("cannot open {}", from.display()))?;
+    Ok((doc, to))
+}
+
 /// Describes what the user may want to fix. Empty if there is nothing.
-fn describe_not_updated(changes: &LinkChanges) -> String {
+pub(super) fn describe_not_updated(changes: &LinkChanges) -> String {
     let updates = changes.updates.iter().map(describe_update);
     list(
         "these links no longer lead to the same file (--update-links would have updated them):",
@@ -63,7 +70,10 @@ fn describe_not_updated(changes: &LinkChanges) -> String {
 }
 
 /// Describes what has been changed and what is left to do.
-fn describe_updated(changes: &LinkChanges, failed: &[(PathBuf, AccessLibraryError)]) -> String {
+pub(super) fn describe_updated(
+    changes: &LinkChanges,
+    failed: &[(PathBuf, AccessLibraryError)],
+) -> String {
     let has_failed = |source: &PathBuf| failed.iter().any(|(path, _)| path == source);
     let (failed_updates, updates): (Vec<_>, Vec<_>) =
         changes.updates.iter().partition(|u| has_failed(&u.source));

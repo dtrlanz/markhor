@@ -51,6 +51,28 @@ pub(super) async fn new_name(
     Ok(None)
 }
 
+/// An available name for the directory of a copy of `source` at `new_source`. The name `dir` is only
+/// used again if it was not named after the document, or if `prefer_old_name`.
+pub(super) async fn name_for_copy(
+    dir: &str,
+    source: &Path,
+    new_source: &Path,
+    prefer_old_name: bool,
+) -> Result<String, AccessLibraryError> {
+    let mut names = candidates(new_source);
+    if prefer_old_name || !candidates(source).iter().any(|name| name == dir) {
+        names.insert(0, dir.to_string());
+    }
+    for name in names {
+        if !fs::try_exists(absolute_dir(new_source, &name)).await? {
+            return Ok(name);
+        }
+    }
+    Err(AccessLibraryError::AttachmentNamesTaken(
+        new_source.to_path_buf(),
+    ))
+}
+
 /// Creates a directory for the attachments of `source`. Returns its name.
 ///
 /// Never uses a directory that exists already, since it may be someone's own.

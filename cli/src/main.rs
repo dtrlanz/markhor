@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use commands::{chat::ChatArgs, import::ImportArgs, init::InitArgs, mv::MoveArgs};
+use commands::{chat::ChatArgs, copy::CopyArgs, import::ImportArgs, init::InitArgs, mv::MoveArgs};
 
 /// Markhor: chat with AI models and import documents into collections.
 #[derive(Parser)]
@@ -20,6 +20,8 @@ struct Cli {
 enum Command {
     /// Chat with an AI assistant in the terminal.
     Chat(ChatArgs),
+    /// Copy a document, along with its metadata and attachments.
+    Copy(CopyArgs),
     /// Import a document, recognizing its text with OCR.
     Import(ImportArgs),
     /// Create a collection in the current folder.
@@ -40,6 +42,7 @@ async fn main() -> Result<()> {
 
     match Cli::parse().command {
         Command::Chat(args) => commands::chat::run(args).await,
+        Command::Copy(args) => commands::copy::run(args).await,
         Command::Import(args) => commands::import::run(args).await,
         Command::Init(args) => commands::init::run(args).await,
         Command::Move(args) => commands::mv::run(args).await,

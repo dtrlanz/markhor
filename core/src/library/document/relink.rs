@@ -68,11 +68,11 @@ pub enum ManualLinkReason {
 /// Changes to a file. They are made directly in the file instead of saving the document, so that
 /// everything else is certain to stay as it is.
 #[derive(Debug)]
-struct FileEdits {
+pub(super) struct FileEdits {
     /// The document, as a path within the collection after the move.
     source: PathBuf,
     /// Absolute path of the file. For the moved document, this is the path before the move.
-    path: PathBuf,
+    pub path: PathBuf,
     /// The content that the edits are based on.
     content: String,
     /// What to replace, without overlaps.
@@ -81,6 +81,12 @@ struct FileEdits {
 
 impl FileEdits {
     async fn apply(&self) -> Result<(), AccessLibraryError> {
+        fs::write(&self.path, self.new_content().await?).await?;
+        Ok(())
+    }
+
+    /// Fails if the file has changed since the edits were prepared.
+    pub async fn new_content(&self) -> Result<String, AccessLibraryError> {
         if fs::read_to_string(&self.path).await? != self.content {
             return Err(AccessLibraryError::TextConflict(self.path.clone()));
         }
@@ -91,8 +97,34 @@ impl FileEdits {
         for (range, new) in replacements {
             content.replace_range(range.clone(), new);
         }
-        fs::write(&self.path, content).await?;
-        Ok(())
+        Ok(content)
+    }
+
+    /// Adds the new name of the attachments directory to the metadata.
+    pub fn with_attachments(mut self, dir: &str) -> Result<Self, AccessLibraryError> {
+        let block = front_matter::split(&self.content).0;
+        let field = ("attachments".into(), Some(dir.into()));
+        let new_block = front_matter::update(block, &[field]).ok_or_else(|| {
+            AccessLibraryError::InvalidMetadata {
+                path: self.path.clone(),
+                reason: "cannot change front matter that is not a mapping".into(),
+            }
+        })?;
+        self.replacements.push((0..block.len(), new_block));
+        Ok(self)
+    }
+}
+
+impl LinkChanges {
+    /// Changes the text of other documents. Returns those for which this failed.
+    pub(super) async fn apply_edits(&mut self) -> Vec<(PathBuf, AccessLibraryError)> {
+        let mut failed = Vec::new();
+        for edits in self.edits.drain(..) {
+            if let Err(e) = edits.apply().await {
+                failed.push((edits.source, e));
+            }
+        }
+        failed
     }
 }
 
@@ -159,12 +191,7 @@ impl Document {
             None => self.carry_out(plan).await?,
         }
 
-        let mut failed = Vec::new();
-        for edits in changes.edits.drain(..) {
-            if let Err(e) = edits.apply().await {
-                failed.push((edits.source, e));
-            }
-        }
+        let failed = changes.apply_edits().await;
         Ok((changes, failed))
     }
 
@@ -175,40 +202,47 @@ impl Document {
         new_dir: &str,
         changes: &mut LinkChanges,
     ) -> Result<bool, AccessLibraryError> {
-        let old_dir = self.metadata.attachments.as_deref().unwrap_or_default();
-        let prefix = format!("{old_dir}/");
-        if changes.manual.iter().any(|l| l.target.contains(&prefix)) {
+        let edits = self.metadata_file_edits(changes.own_edits.take()).await?;
+        if self.needs_old_attachments_name(changes, &edits) {
             return Ok(false);
         }
-        let mut edits = match changes.own_edits.take() {
-            Some(edits) => edits,
-            None => {
-                let path = self.sidecar_path().unwrap_or(&self.absolute_path);
-                FileEdits {
-                    source: self.path().to_path_buf(),
-                    path: path.to_path_buf(),
-                    content: fs::read_to_string(path).await?,
-                    replacements: Vec::new(),
-                }
-            }
-        };
+        changes.own_edits = Some(edits.with_attachments(new_dir)?);
+        Ok(true)
+    }
+
+    /// Edits for the file holding the metadata, which start with `edits` of the text, if any.
+    pub(super) async fn metadata_file_edits(
+        &self,
+        edits: Option<FileEdits>,
+    ) -> Result<FileEdits, AccessLibraryError> {
+        if let Some(edits) = edits {
+            return Ok(edits);
+        }
+        let path = self.sidecar_path().unwrap_or(&self.absolute_path);
+        Ok(FileEdits {
+            source: self.path().to_path_buf(),
+            path: path.to_path_buf(),
+            content: fs::read_to_string(path).await?,
+            replacements: Vec::new(),
+        })
+    }
+
+    /// Whether something would still need the name of the attachments directory after `edits` to the
+    /// file of this document.
+    pub(super) fn needs_old_attachments_name(
+        &self,
+        changes: &LinkChanges,
+        edits: &FileEdits,
+    ) -> bool {
+        let old_dir = self.metadata.attachments.as_deref().unwrap_or_default();
+        let prefix = format!("{old_dir}/");
         // It may be used in ways that are not recognized as links, such as HTML
         let count = |text: &str| text.matches(&prefix).count();
         let replaced = edits.replacements.iter();
         let updated: usize = replaced
             .map(|(range, _)| count(&edits.content[range.clone()]))
             .sum();
-        if count(&edits.content) > updated {
-            return Ok(false);
-        }
-        let block = front_matter::split(&edits.content).0;
-        let field = ("attachments".into(), Some(new_dir.into()));
-        let Some(new_block) = front_matter::update(block, &[field]) else {
-            return Ok(false);
-        };
-        edits.replacements.push((0..block.len(), new_block));
-        changes.own_edits = Some(edits);
-        Ok(true)
+        count(&edits.content) > updated || changes.manual.iter().any(|l| l.target.contains(&prefix))
     }
 
     async fn link_changes_of(&self, plan: &MovePlan) -> Result<LinkChanges, AccessLibraryError> {
@@ -216,22 +250,32 @@ impl Document {
         let before = FileIndex::read(root).await?;
         let relinker = Relinker {
             root,
-            after: before.after(&plan.moves),
-            before,
+            before: &before,
+            after: &before.after(&plan.moves),
             moves: &plan.moves,
         };
         let mut changes = LinkChanges::default();
 
         changes.own_edits = relinker.search(self, &plan.new_path, &mut changes).await?;
+        self.search_documents(&relinker, Some(&self.absolute_path), &mut changes)
+            .await?;
+        Ok(changes)
+    }
+
+    /// Searches all documents of the collection except for the one at `except`.
+    pub(super) async fn search_documents(
+        &self,
+        relinker: &Relinker<'_>,
+        except: Option<&Path>,
+        changes: &mut LinkChanges,
+    ) -> Result<(), AccessLibraryError> {
+        let root = self.collection.path();
         let mut documents = self.collection.root().read_recursive().await?;
         while let Some(other) = documents.next_entry().await? {
-            if other.absolute_path == self.absolute_path {
+            if except == Some(&other.absolute_path) {
                 continue;
             }
-            match relinker
-                .search(&other, &other.absolute_path, &mut changes)
-                .await
-            {
+            match relinker.search(&other, &other.absolute_path, changes).await {
                 Ok(edits) => changes.edits.extend(edits),
                 Err(_) => changes.unreadable.push(other.path().to_path_buf()),
             }
@@ -244,10 +288,10 @@ impl Document {
         changes.updates.sort_by(|a, b| a.source.cmp(&b.source));
         changes.manual.sort_by(|a, b| a.source.cmp(&b.source));
         changes.unreadable.sort();
-        Ok(changes)
+        Ok(())
     }
 
-    fn has_unsaved_changes(&self) -> bool {
+    pub(super) fn has_unsaved_changes(&self) -> bool {
         // Changing anything requires loading the text first
         self.text.get().is_some_and(|text| {
             let export = text.current.export(&mut self.metadata.doc_parts.clone());
@@ -274,11 +318,14 @@ impl Document {
     }
 }
 
-struct Relinker<'a> {
-    root: &'a Path,
-    before: FileIndex,
-    after: FileIndex,
-    moves: &'a [(PathBuf, PathBuf)],
+pub(super) struct Relinker<'a> {
+    /// Absolute path of the collection.
+    pub root: &'a Path,
+    pub before: &'a FileIndex,
+    pub after: &'a FileIndex,
+    /// The old and new paths of files and directories. Links to the old ones should lead to the new
+    /// ones.
+    pub moves: &'a [(PathBuf, PathBuf)],
 }
 
 enum Outcome {
@@ -290,7 +337,7 @@ enum Outcome {
 impl Relinker<'_> {
     /// Adds the links in `document`, which will be at `new_path`, to `changes`. Returns the edits
     /// needed to update its text. If this fails, `changes` stays as it is.
-    async fn search(
+    pub async fn search(
         &self,
         document: &Document,
         new_path: &Path,
@@ -371,10 +418,10 @@ impl Relinker<'_> {
         new_source: &Path,
     ) -> Outcome {
         let mut find: fn(&FileIndex, &Path, &Link, &Path) -> Vec<PathBuf> = FileIndex::find;
-        let mut old_files = find(&self.before, self.root, link, old_source);
+        let mut old_files = find(self.before, self.root, link, old_source);
         if old_files.is_empty() && cfg!(any(windows, target_os = "macos")) {
             find = FileIndex::find_ignoring_case;
-            old_files = find(&self.before, self.root, link, old_source);
+            old_files = find(self.before, self.root, link, old_source);
         }
         let expected: HashSet<_> = old_files.iter().map(|path| self.new_path(path)).collect();
         let leads_to_expected = |target: &str| {
@@ -382,7 +429,7 @@ impl Relinker<'_> {
                 target: target.to_string(),
                 is_wiki: link.is_wiki,
             };
-            let files = find(&self.after, self.root, &link, new_source);
+            let files = find(self.after, self.root, &link, new_source);
             files.into_iter().collect::<HashSet<_>>() == expected
         };
         // This includes links that lead to a new file by chance, but were broken before
@@ -573,7 +620,7 @@ fn encode(path: &str, in_angle_brackets: bool) -> String {
 }
 
 /// The files of a collection, for finding out where links lead. All paths are absolute.
-struct FileIndex {
+pub(super) struct FileIndex {
     files: HashSet<PathBuf>,
     folders: HashSet<PathBuf>,
     /// The same files by their name in lowercase.
@@ -581,7 +628,7 @@ struct FileIndex {
 }
 
 impl FileIndex {
-    async fn read(root: &Path) -> Result<Self, std::io::Error> {
+    pub async fn read(root: &Path) -> Result<Self, std::io::Error> {
         let mut files = HashSet::new();
         let mut folders = HashSet::new();
         let mut unread = vec![root.to_path_buf()];
@@ -621,6 +668,13 @@ impl FileIndex {
             paths.map(|path| new_path(moves, path)).collect()
         };
         Self::new(new_paths(&self.files), new_paths(&self.folders))
+    }
+
+    pub fn with_copies(&self, copies: &[(PathBuf, PathBuf)]) -> Self {
+        let mut new = self.after(copies);
+        new.files.extend(self.files.iter().cloned());
+        new.folders.extend(self.folders.iter().cloned());
+        Self::new(new.files, new.folders)
     }
 
     /// The files that `link` can lead to if it is in the document at `source`. There can only be

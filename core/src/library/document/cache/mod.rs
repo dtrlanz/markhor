@@ -34,6 +34,24 @@ async fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Copies the files directly in `from`, replacing anything left at `to` by an earlier document.
+async fn copy_files(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::try_exists(to).await? {
+        fs::remove_dir_all(to).await?;
+    }
+    if !fs::try_exists(from).await? {
+        return Ok(());
+    }
+    fs::create_dir_all(to).await?;
+    let mut entries = fs::read_dir(from).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name())).await?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Cache {
     /// `None` if the cache is only kept in memory.
@@ -79,6 +97,18 @@ impl Cache {
                 (Some(dir), Some(file_name)) => Some(dir.join(file_name)),
                 _ => None,
             };
+        }
+    }
+
+    /// Copies the stored cache of the document at `from` for its copy at `to`. If this fails, the cache
+    /// of the copy will have to be rebuilt.
+    pub async fn copy(from: &Path, to: &Path, collection: &Collection) {
+        let from = Cache::new(from, collection).await.cache_dir;
+        let to = Cache::new(to, collection).await.cache_dir;
+        if let (Some(from), Some(to)) = (from, to)
+            && let Err(e) = copy_files(&from, &to).await
+        {
+            warn!("Could not copy cache from {from:?} to {to:?}: {e}");
         }
     }
 

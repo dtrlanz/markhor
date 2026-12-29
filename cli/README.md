@@ -30,6 +30,7 @@ cargo run -p markhor_cli -- import scan.pdf
 cargo run -p markhor_cli -- import https://example.com/report.pdf --folder notes
 cargo run -p markhor_cli -- import scan.pdf --pages 0,1 --no-images
 cargo run -p markhor_cli -- move scan.pdf reports/2024.pdf --update-links
+cargo run -p markhor_cli -- copy scan.pdf reports/2024.pdf
 ```
 
 ### `init`
@@ -115,6 +116,21 @@ their targets are changed.
 
 A folder that is not in a collection counts as a collection of its own, so documents can
 only be moved to folders inside it. Use `init` in a parent folder to change that.
+
+### `copy`
+
+Copies a document within its collection. The second path is the path of the copy, or an
+existing folder to copy the document into.
+
+- The metadata, attachments and cache of the document are copied along with it. The copy
+  gets an attachments directory of its own, which is usually named after it.
+- Links in the copy are adjusted so that they lead to the same files, or to the new ones
+  if they are part of the copy. HTML and links in the metadata are not adjusted.
+- Nothing is ever overwritten. If a name is taken, nothing is copied.
+- The file extension cannot be changed.
+- Other documents are not changed. If wiki links like `[[note]]` in them no longer lead
+  to the same file because there are now several with that name, they are listed. With
+  `--update-links`, they are updated as in `move`.
 
 ## Logging
 

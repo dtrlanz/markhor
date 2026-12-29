@@ -11,7 +11,7 @@ cargo test -p markhor_core                # one crate
 cargo test -p markhor_core provide        # tests matching a substring
 cargo test -p markhor_core dependencies::provide::tests::derive_provide -- --exact
 
-cargo run -p markhor_cli -- init          # also: chat, import, move (see cli/README.md)
+cargo run -p markhor_cli -- init          # also: chat, import, move, copy (see cli/README.md)
 cargo run -p markhor_chat_sim -- --seed 1 # chat UI against a scripted model, no API keys
 ```
 

@@ -29,11 +29,13 @@ use crate::{
 mod attachments;
 mod cache;
 pub mod chunks;
+mod copy;
 mod front_matter;
 mod links;
 mod relink;
 mod sidecar;
 pub mod text;
+pub use copy::DocumentCopy;
 pub use links::{Backlink, Backlinks};
 pub use relink::{LinkChanges, LinkUpdate, ManualLink, ManualLinkReason};
 pub use sidecar::TextLocation;
@@ -935,6 +937,53 @@ impl Document {
         rename_attachments: bool,
     ) -> Result<MovePlan, AccessLibraryError> {
         let old_path = self.absolute_path.clone();
+        let (new_path, new_storage, mut moves) = self.plan_files(path).await?;
+        let mut new_attachments = None;
+        if let Some(dir) = &self.metadata.attachments {
+            let old_dir = attachments::absolute_dir(&old_path, dir);
+            if rename_attachments {
+                new_attachments = attachments::new_name(dir, &old_path, &new_path).await?;
+            }
+            let is_same_folder = old_path.parent() == new_path.parent();
+            let has_to_move = !is_same_folder || new_attachments.is_some();
+            if !has_to_move || !fs::try_exists(&old_dir).await? {
+                new_attachments = None;
+            } else {
+                match self.check_attachments_not_shared(&old_dir).await {
+                    Ok(()) => {
+                        let new_dir = new_attachments.as_ref().unwrap_or(dir);
+                        moves.push((old_dir, attachments::absolute_dir(&new_path, new_dir)));
+                    }
+                    // It can stay where it is
+                    Err(AccessLibraryError::AttachmentsShared { .. }) if is_same_folder => {
+                        new_attachments = None;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        for (from, to) in &moves {
+            if fs::try_exists(to).await? && !is_case_change(from, to).await {
+                return Err(AccessLibraryError::FileAlreadyExists(to.clone()));
+            }
+        }
+
+        Ok(MovePlan {
+            new_path,
+            new_storage,
+            new_attachments,
+            moves,
+        })
+    }
+
+    /// Checks whether the document could be at `path`, apart from whether files exist there already.
+    /// Returns the absolute path, the storage, and the old and new paths of the source file and the
+    /// sidecar, in this order.
+    async fn plan_files(
+        &self,
+        path: &Path,
+    ) -> Result<(PathBuf, Storage, Vec<(PathBuf, PathBuf)>), AccessLibraryError> {
+        let old_path = self.absolute_path.clone();
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(AccessLibraryError::InvalidDocumentName(path.to_path_buf()));
         };
@@ -982,42 +1031,7 @@ impl Document {
             }
             Storage::FrontMatter => Storage::FrontMatter,
         };
-        let mut new_attachments = None;
-        if let Some(dir) = &self.metadata.attachments {
-            let old_dir = attachments::absolute_dir(&old_path, dir);
-            if rename_attachments {
-                new_attachments = attachments::new_name(dir, &old_path, &new_path).await?;
-            }
-            let is_same_folder = old_path.parent() == new_path.parent();
-            let has_to_move = !is_same_folder || new_attachments.is_some();
-            if !has_to_move || !fs::try_exists(&old_dir).await? {
-                new_attachments = None;
-            } else {
-                match self.check_attachments_not_shared(&old_dir).await {
-                    Ok(()) => {
-                        let new_dir = new_attachments.as_ref().unwrap_or(dir);
-                        moves.push((old_dir, attachments::absolute_dir(&new_path, new_dir)));
-                    }
-                    // It can stay where it is
-                    Err(AccessLibraryError::AttachmentsShared { .. }) if is_same_folder => {
-                        new_attachments = None;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        for (from, to) in &moves {
-            if fs::try_exists(to).await? && !is_case_change(from, to).await {
-                return Err(AccessLibraryError::FileAlreadyExists(to.clone()));
-            }
-        }
-
-        Ok(MovePlan {
-            new_path,
-            new_storage,
-            new_attachments,
-            moves,
-        })
+        Ok((new_path, new_storage, moves))
     }
 
     async fn carry_out(&mut self, plan: MovePlan) -> Result<(), AccessLibraryError> {
